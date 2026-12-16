@@ -1,0 +1,6 @@
+{
+  "name": "AVIATOR X",
+  "description": "BEYOND THE LIMITS. Next-generation aviation gaming entertainment platform featuring 3D Aviator, crash & casino games, AI Intelligence Centre, M-PESA Daraja sandbox architecture, and Admin Control Center.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

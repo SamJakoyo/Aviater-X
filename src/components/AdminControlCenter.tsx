@@ -1,0 +1,878 @@
+import { useState, useEffect } from 'react';
+import {
+  LayoutDashboard,
+  Users,
+  Gamepad2,
+  Plane,
+  BrainCircuit,
+  Globe,
+  Smartphone,
+  CreditCard,
+  Gift,
+  ShieldCheck,
+  FileBarChart2,
+  Download,
+  RefreshCw,
+  Lock,
+} from 'lucide-react';
+import { authFetch } from '../lib/firebase.ts';
+import type {
+  AIReportItem,
+  ComplianceConfig,
+  GameCatalogItem,
+  PaymentTx,
+  PromoCampaign,
+  UserProfile,
+} from '../types.ts';
+
+type AdminTab =
+  | 'overview'
+  | 'users'
+  | 'games'
+  | 'aviator'
+  | 'ai'
+  | 'website'
+  | 'mobile'
+  | 'payments'
+  | 'promotions'
+  | 'security'
+  | 'reports';
+
+interface AdminOverviewData {
+  admin: { id: number; email: string; role: string };
+  kpis: {
+    totalUsers: number;
+    activeUsers: number;
+    totalGames: number;
+    activeGames: number;
+    totalBets: number;
+    totalPayments: number;
+    completedPayments: number;
+    failedPayments: number;
+    totalSandboxDeposited: number;
+    totalAiReports: number;
+    openTickets: number;
+  };
+  engineHealth: {
+    status: string;
+    phase: string;
+    currentRound: number;
+    connectedClients: number;
+    activeBetsCount: number;
+    provablyFairEngine: string;
+    adminOverrideDisabled: boolean;
+  };
+  users: UserProfile[];
+  games: GameCatalogItem[];
+  rounds: {
+    id: number;
+    roundNumber: number;
+    crashMultiplier: number;
+    serverSeedHash: string;
+    playerCount: number;
+    startedAt: string;
+  }[];
+  payments: PaymentTx[];
+  promotions: PromoCampaign[];
+  referrals: {
+    id: number;
+    referralCode: string;
+    status: string;
+    fraudRiskScore: number;
+    createdAt: string;
+  }[];
+  aiReports: AIReportItem[];
+  compliance: ComplianceConfig | null;
+  auditLogs: {
+    id: number;
+    actorEmail: string;
+    actorRole: string;
+    action: string;
+    targetType: string;
+    targetId: string | null;
+    createdAt: string;
+  }[];
+  supportTickets: {
+    id: number;
+    email: string;
+    subject: string;
+    category: string;
+    status: string;
+    createdAt: string;
+  }[];
+  siteContent: { id: number; key: string; title: string; content: Record<string, unknown> }[];
+}
+
+const ADMIN_TABS: { id: AdminTab; label: string; Icon: typeof LayoutDashboard }[] = [
+  { id: 'overview', label: 'A. Overview', Icon: LayoutDashboard },
+  { id: 'users', label: 'B. Users', Icon: Users },
+  { id: 'games', label: 'C. Games', Icon: Gamepad2 },
+  { id: 'aviator', label: 'D. Aviator Engine', Icon: Plane },
+  { id: 'ai', label: 'E. AI Management', Icon: BrainCircuit },
+  { id: 'website', label: 'F. Website CMS', Icon: Globe },
+  { id: 'mobile', label: 'G. Mobile Apps', Icon: Smartphone },
+  { id: 'payments', label: 'H. M-PESA Payments', Icon: CreditCard },
+  { id: 'promotions', label: 'I. Promotions', Icon: Gift },
+  { id: 'security', label: 'J. Security & Audit', Icon: ShieldCheck },
+  { id: 'reports', label: 'K. Reports Export', Icon: FileBarChart2 },
+];
+
+export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefresh: () => Promise<void> }) {
+  const [tab, setTab] = useState<AdminTab>('overview');
+  const [data, setData] = useState<AdminOverviewData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [userSearch, setUserSearch] = useState('');
+
+  // New promo form
+  const [promoCode, setPromoCode] = useState('');
+  const [promoName, setPromoName] = useState('');
+  const [promoRate, setPromoRate] = useState('50');
+
+  // Website & Mobile CMS draft
+  const [announcementDraft, setAnnouncementDraft] = useState('');
+  const [iosVersionDraft, setIosVersionDraft] = useState('1.4.0-demo');
+  const [androidVersionDraft, setAndroidVersionDraft] = useState('1.4.0-demo');
+
+  const fetchOverview = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await authFetch('/api/admin/overview');
+      const json = await res.json();
+      if (!res.ok) {
+        setError(json.error || 'Administrator authorization required.');
+        return;
+      }
+      setData(json);
+      const banner = json.siteContent?.find((c: { key: string }) => c.key === 'homepage_banner');
+      if (banner?.content?.announcement) setAnnouncementDraft(String(banner.content.announcement));
+      const mob = json.siteContent?.find((c: { key: string }) => c.key === 'mobile_app_config');
+      if (mob?.content?.iosVersion) setIosVersionDraft(String(mob.content.iosVersion));
+      if (mob?.content?.androidVersion) setAndroidVersionDraft(String(mob.content.androidVersion));
+    } catch {
+      setError('Unable to reach Control Center API.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchOverview();
+  }, []);
+
+  const flash = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  const updateUser = async (id: number, patch: Record<string, unknown>) => {
+    const res = await authFetch(`/api/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      flash('User updated & immutable audit log recorded.');
+      await fetchOverview();
+    }
+  };
+
+  const toggleGameStatus = async (g: GameCatalogItem) => {
+    const nextStatus = g.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    const res = await authFetch(`/api/admin/games/${g.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    if (res.ok) {
+      flash(`${g.name} set to ${nextStatus}.`);
+      await fetchOverview();
+      await onGlobalRefresh();
+    }
+  };
+
+  const createPromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await authFetch('/api/admin/promotions', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: promoCode,
+        name: promoName,
+        campaignType: 'SEASONAL',
+        ratePercent: Number(promoRate),
+      }),
+    });
+    if (res.ok) {
+      setPromoCode('');
+      setPromoName('');
+      flash('Campaign created in compliance-locked state (DISABLED_PENDING_APPROVAL).');
+      await fetchOverview();
+      await onGlobalRefresh();
+    }
+  };
+
+  const toggleAiModule = async () => {
+    if (!data?.compliance) return;
+    const res = await authFetch('/api/admin/compliance', {
+      method: 'PATCH',
+      body: JSON.stringify({ aiAssistantEnabled: !data.compliance.aiAssistantEnabled }),
+    });
+    if (res.ok) {
+      flash('AI Assistant module setting updated.');
+      await fetchOverview();
+    }
+  };
+
+  const saveBanner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const existing = data?.siteContent.find((c) => c.key === 'homepage_banner')?.content || {};
+    const res = await authFetch('/api/admin/content/homepage_banner', {
+      method: 'PATCH',
+      body: JSON.stringify({ content: { ...existing, announcement: announcementDraft } }),
+    });
+    if (res.ok) {
+      flash('Website banner updated & audited.');
+      await fetchOverview();
+      await onGlobalRefresh();
+    }
+  };
+
+  const saveMobileConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const existing = data?.siteContent.find((c) => c.key === 'mobile_app_config')?.content || {};
+    const res = await authFetch('/api/admin/content/mobile_app_config', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        content: { ...existing, iosVersion: iosVersionDraft, androidVersion: androidVersionDraft },
+      }),
+    });
+    if (res.ok) {
+      flash('Mobile app configuration saved & audited.');
+      await fetchOverview();
+    }
+  };
+
+  const downloadCsv = (filename: string, headers: string[], rows: (string | number | null)[][]) => {
+    const csv = [
+      headers.join(','),
+      ...rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')),
+    ].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] flex items-center justify-center text-sm text-[#9299A6]">
+        Loading AVIATOR X Control Center...
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] flex items-center justify-center p-6">
+        <div className="max-w-md p-6 rounded-xl bg-[#141720] border border-white/10 text-center space-y-3">
+          <Lock className="w-8 h-8 text-[#F12E3B] mx-auto" />
+          <h1 className="font-display font-bold text-xl text-white">Control Center Restricted</h1>
+          <p className="text-xs text-[#9299A6]">{error || 'Sign in with an authorized administrator account.'}</p>
+        </div>
+      </div>
+    );
+  }
+
+  const filteredUsers = data.users.filter(
+    (u) =>
+      u.email.toLowerCase().includes(userSearch.toLowerCase()) ||
+      u.displayName.toLowerCase().includes(userSearch.toLowerCase()),
+  );
+
+  return (
+    <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] text-white pb-20 md:pb-12">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Admin Sidebar */}
+        <aside className="lg:col-span-3 space-y-4">
+          <div className="p-4 rounded-xl bg-[#141720] border border-white/10 space-y-1">
+            <div className="font-display font-bold text-base text-white">
+              AVIATOR X CONTROL CENTER
+            </div>
+            <div className="text-xs text-[#9299A6] truncate">{data.admin.email}</div>
+            <div className="text-[11px] font-mono text-[#F12E3B] pt-1">{data.admin.role}</div>
+          </div>
+
+          <nav className="rounded-xl bg-[#141720] border border-white/10 p-2 space-y-1">
+            {ADMIN_TABS.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                className={`w-full px-3 py-2 rounded-lg text-left text-xs font-medium flex items-center gap-2.5 transition-colors cursor-pointer ${
+                  tab === id
+                    ? 'bg-[#F12E3B] text-white'
+                    : 'text-[#C5CAD3] hover:bg-white/5 hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{label}</span>
+              </button>
+            ))}
+          </nav>
+        </aside>
+
+        {/* Main Control Viewport */}
+        <main className="lg:col-span-9 space-y-5">
+          <div className="flex items-center justify-between">
+            <h1 className="font-display font-bold text-2xl text-white">
+              {ADMIN_TABS.find((t) => t.id === tab)?.label}
+            </h1>
+            <button
+              type="button"
+              onClick={() => void fetchOverview()}
+              className="px-3.5 py-1.5 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-md text-xs text-[#C5CAD3] flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Sync</span>
+            </button>
+          </div>
+
+          {toast && (
+            <div className="p-3 rounded-lg bg-[#16A34A]/15 border border-[#16A34A]/40 text-xs text-white">
+              {toast}
+            </div>
+          )}
+
+          {/* A. OVERVIEW */}
+          {tab === 'overview' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                {[
+                  { label: 'Registered Users', val: data.kpis.totalUsers },
+                  { label: 'Active Games', val: `${data.kpis.activeGames}/${data.kpis.totalGames}` },
+                  { label: 'Settled Bets', val: data.kpis.totalBets },
+                  { label: 'Sandbox KES Deposited', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
+                  { label: 'Completed STK Pushes', val: data.kpis.completedPayments },
+                  { label: 'Failed STK Pushes', val: data.kpis.failedPayments },
+                  { label: 'AI Reports Archived', val: data.kpis.totalAiReports },
+                  { label: 'Open Support Tickets', val: data.kpis.openTickets },
+                ].map((m) => (
+                  <div key={m.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                    <div className="text-xs text-[#9299A6]">{m.label}</div>
+                    <div className="font-mono font-bold text-xl tabular-nums text-white mt-1">
+                      {m.val}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-2 text-xs text-[#C5CAD3]">
+                <div className="font-display font-bold text-base text-white">
+                  Compliance & Production Lock Summary
+                </div>
+                <p>
+                  Real-Money Gaming: <strong>DISABLED</strong> · M-PESA Production Settlement: <strong>DISABLED (Sandbox Active)</strong> · Deposit-Linked Promotions: <strong>DISABLED_PENDING_APPROVAL</strong> · Live Game Outcome Manipulation: <strong>STRICTLY PROHIBITED</strong>
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* B. USER MANAGEMENT */}
+          {tab === 'users' && (
+            <div className="space-y-4">
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search users by email or display name..."
+                className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
+              />
+              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#080A10] text-[#9299A6]">
+                    <tr>
+                      <th className="px-4 py-2.5">User</th>
+                      <th className="px-4 py-2.5">Role</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5">KYC</th>
+                      <th className="px-4 py-2.5 text-right">Sandbox KES</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {filteredUsers.map((u) => (
+                      <tr key={u.id}>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-white">{u.displayName}</div>
+                          <div className="text-[11px] text-[#9299A6]">{u.email}</div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[#C5CAD3]">{u.role}</td>
+                        <td className="px-4 py-2.5">{u.status}</td>
+                        <td className="px-4 py-2.5">{u.kycStatus}</td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                          {u.sandboxCashBalance.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-2.5 text-right space-x-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void updateUser(u.id, {
+                                status: u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
+                              })
+                            }
+                            className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs cursor-pointer"
+                          >
+                            {u.status === 'ACTIVE' ? 'Suspend' : 'Reactivate'}
+                          </button>
+                          {u.kycStatus !== 'VERIFIED' && (
+                            <button
+                              type="button"
+                              onClick={() => void updateUser(u.id, { kycStatus: 'VERIFIED' })}
+                              className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] text-xs cursor-pointer"
+                            >
+                              Verify KYC
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* C. GAME MANAGEMENT */}
+          {tab === 'games' && (
+            <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-[#080A10] text-[#9299A6]">
+                  <tr>
+                    <th className="px-4 py-2.5">Game</th>
+                    <th className="px-4 py-2.5">Category</th>
+                    <th className="px-4 py-2.5 text-right">RTP</th>
+                    <th className="px-4 py-2.5 text-right">Rounds Played</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Toggle</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {data.games.map((g) => (
+                    <tr key={g.id}>
+                      <td className="px-4 py-2.5 font-medium text-white">{g.name}</td>
+                      <td className="px-4 py-2.5 text-[#9299A6]">{g.category}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">{g.rtpPercent}%</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {g.totalRoundsPlayed.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-2.5 font-semibold">
+                        <span className={g.status === 'ACTIVE' ? 'text-[#16A34A]' : 'text-[#F12E3B]'}>
+                          {g.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void toggleGameStatus(g)}
+                          className="px-3 py-1 rounded bg-white/5 hover:bg-white/10 text-xs cursor-pointer"
+                        >
+                          {g.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* D. AVIATOR MANAGEMENT */}
+          {tab === 'aviator' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                  <div className="text-xs text-[#9299A6]">Engine Status</div>
+                  <div className="font-mono font-bold text-lg text-[#16A34A] mt-1">
+                    {data.engineHealth.status}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                  <div className="text-xs text-[#9299A6]">Current Round</div>
+                  <div className="font-mono font-bold text-lg text-white tabular-nums mt-1">
+                    #{data.engineHealth.currentRound}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                  <div className="text-xs text-[#9299A6]">Live Phase</div>
+                  <div className="font-mono font-bold text-lg text-white mt-1">
+                    {data.engineHealth.phase}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                  <div className="text-xs text-[#9299A6]">Admin Outcome Override</div>
+                  <div className="font-mono font-bold text-lg text-[#F12E3B] mt-1">
+                    DISABLED
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                  Recent Cryptographic Flight Rounds
+                </div>
+                <table className="w-full text-xs text-left font-mono tabular-nums">
+                  <thead className="bg-[#080A10] text-[#9299A6] font-sans">
+                    <tr>
+                      <th className="px-4 py-2">Round</th>
+                      <th className="px-4 py-2 text-right">Crash Point</th>
+                      <th className="px-4 py-2">SHA-256 Seed Hash</th>
+                      <th className="px-4 py-2">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {data.rounds.slice(0, 15).map((r) => (
+                      <tr key={r.id}>
+                        <td className="px-4 py-2 text-white">#{r.roundNumber}</td>
+                        <td className="px-4 py-2 text-right font-bold text-[#F12E3B]">
+                          {r.crashMultiplier.toFixed(2)}x
+                        </td>
+                        <td className="px-4 py-2 text-[#9299A6] truncate max-w-[260px]">
+                          {r.serverSeedHash}
+                        </td>
+                        <td className="px-4 py-2 text-[#9299A6]">
+                          {new Date(r.startedAt).toLocaleTimeString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* E. AI MANAGEMENT */}
+          {tab === 'ai' && (
+            <div className="space-y-4">
+              <div className="p-5 rounded-xl bg-[#141720] border border-white/10 flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-sm text-white">AI Gaming Assistant Module</div>
+                  <div className="text-xs text-[#9299A6]">
+                    Model: Gemini 4 Hydrogen · Historical statistical analysis only (zero predictions)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void toggleAiModule()}
+                  className={`px-4 py-2 rounded-md text-xs font-semibold cursor-pointer ${
+                    data.compliance?.aiAssistantEnabled
+                      ? 'bg-[#16A34A] text-white'
+                      : 'bg-white/10 text-[#C5CAD3]'
+                  }`}
+                >
+                  {data.compliance?.aiAssistantEnabled ? 'Enabled (Click to Disable)' : 'Disabled (Click to Enable)'}
+                </button>
+              </div>
+              <div className="rounded-xl bg-[#141720] border border-white/10 p-5 space-y-3">
+                <div className="font-semibold text-sm text-white">
+                  Archived AI Reports ({data.aiReports.length})
+                </div>
+                {data.aiReports.map((rep) => (
+                  <div key={rep.id} className="p-3 rounded-lg bg-[#080A10] border border-white/10 text-xs">
+                    <div className="font-semibold text-white">{rep.title}</div>
+                    <div className="text-[#9299A6] mt-0.5">{rep.reportType} · {new Date(rep.createdAt).toLocaleString()}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* F. WEBSITE CMS */}
+          {tab === 'website' && (
+            <form onSubmit={saveBanner} className="p-6 rounded-xl bg-[#141720] border border-white/10 space-y-4">
+              <h2 className="font-display font-bold text-base text-white">Homepage Announcement & Content</h2>
+              <textarea
+                rows={3}
+                value={announcementDraft}
+                onChange={(e) => setAnnouncementDraft(e.target.value)}
+                className="w-full px-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-md text-sm text-white"
+              />
+              <button
+                type="submit"
+                className="px-5 py-2 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-xs font-semibold rounded-md cursor-pointer"
+              >
+                Publish Content Update
+              </button>
+            </form>
+          )}
+
+          {/* G. MOBILE APP MANAGEMENT */}
+          {tab === 'mobile' && (
+            <form onSubmit={saveMobileConfig} className="p-6 rounded-xl bg-[#141720] border border-white/10 space-y-4">
+              <h2 className="font-display font-bold text-base text-white">
+                iOS & Android Demo Build Versions
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-[#9299A6] mb-1">iOS Build Version</label>
+                  <input
+                    type="text"
+                    value={iosVersionDraft}
+                    onChange={(e) => setIosVersionDraft(e.target.value)}
+                    className="w-full px-3.5 py-2 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#9299A6] mb-1">Android Build Version</label>
+                  <input
+                    type="text"
+                    value={androidVersionDraft}
+                    onChange={(e) => setAndroidVersionDraft(e.target.value)}
+                    className="w-full px-3.5 py-2 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="px-5 py-2 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-xs font-semibold rounded-md cursor-pointer"
+              >
+                Save Mobile Configuration
+              </button>
+            </form>
+          )}
+
+          {/* H. PAYMENT MANAGEMENT */}
+          {tab === 'payments' && (
+            <div className="space-y-4">
+              <div className="p-4 rounded-lg bg-[#141720] border border-white/10 text-xs text-[#C5CAD3]">
+                Daraja Environment: <strong className="text-white">SANDBOX</strong> · Currency: <strong>KES</strong> · Min Deposit: <strong>KSh 100</strong> · Production Go-Live: <strong className="text-[#F12E3B]">LOCKED (Awaiting Safaricom & Regulatory Approval)</strong>
+              </div>
+              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <table className="w-full text-xs text-left font-mono tabular-nums">
+                  <thead className="bg-[#080A10] text-[#9299A6] font-sans">
+                    <tr>
+                      <th className="px-4 py-2.5">CheckoutRequestID</th>
+                      <th className="px-4 py-2.5">Phone</th>
+                      <th className="px-4 py-2.5 text-right">Amount</th>
+                      <th className="px-4 py-2.5">Receipt</th>
+                      <th className="px-4 py-2.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {data.payments.map((p) => (
+                      <tr key={p.id}>
+                        <td className="px-4 py-2.5 text-[#C5CAD3]">{p.checkoutRequestId}</td>
+                        <td className="px-4 py-2.5">{p.phone}</td>
+                        <td className="px-4 py-2.5 text-right text-white">KSh {p.amountKes.toLocaleString()}</td>
+                        <td className="px-4 py-2.5">{p.mpesaReceipt || '—'}</td>
+                        <td className="px-4 py-2.5 font-sans font-semibold">{p.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* I. PROMOTION MANAGEMENT */}
+          {tab === 'promotions' && (
+            <div className="space-y-5">
+              <form
+                onSubmit={createPromo}
+                className="p-5 rounded-xl bg-[#141720] border border-white/10 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+              >
+                <div>
+                  <label className="block text-xs text-[#9299A6] mb-1">Code</label>
+                  <input
+                    required
+                    value={promoCode}
+                    onChange={(e) => setPromoCode(e.target.value)}
+                    placeholder="SPRING50"
+                    className="w-full px-3 py-2 bg-[#080A10] border border-white/15 rounded text-xs font-mono text-white uppercase"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#9299A6] mb-1">Campaign Name</label>
+                  <input
+                    required
+                    value={promoName}
+                    onChange={(e) => setPromoName(e.target.value)}
+                    placeholder="Proposed Promotional Campaign"
+                    className="w-full px-3 py-2 bg-[#080A10] border border-white/15 rounded text-xs text-white"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    value={promoRate}
+                    onChange={(e) => setPromoRate(e.target.value)}
+                    className="w-20 px-3 py-2 bg-[#080A10] border border-white/15 rounded text-xs font-mono text-white"
+                  />
+                  <button
+                    type="submit"
+                    className="flex-1 py-2 bg-[#F12E3B] text-white text-xs font-semibold rounded cursor-pointer"
+                  >
+                    Draft
+                  </button>
+                </div>
+              </form>
+
+              <div className="space-y-3">
+                {data.promotions.map((pr) => (
+                  <div
+                    key={pr.id}
+                    className="p-4 rounded-xl bg-[#141720] border border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-semibold text-white">
+                        {pr.name} ({pr.code})
+                      </div>
+                      <div className="text-[#9299A6] mt-0.5">
+                        Rate: {pr.ratePercent}% · Min KSh {pr.minDepositKes} · Cap KSh {pr.maxBonusKes.toLocaleString()}
+                      </div>
+                    </div>
+                    <span className="font-mono text-amber-400">{pr.status}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* J. SECURITY & IMMUTABLE AUDIT LOGS */}
+          {tab === 'security' && (
+            <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+              <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                Immutable Security Audit Trail ({data.auditLogs.length} events)
+              </div>
+              <table className="w-full text-xs text-left">
+                <thead className="bg-[#080A10] text-[#9299A6]">
+                  <tr>
+                    <th className="px-4 py-2">Actor</th>
+                    <th className="px-4 py-2">Role</th>
+                    <th className="px-4 py-2">Action</th>
+                    <th className="px-4 py-2">Target</th>
+                    <th className="px-4 py-2">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5 font-mono">
+                  {data.auditLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="px-4 py-2 font-sans text-white">{log.actorEmail}</td>
+                      <td className="px-4 py-2 text-[#9299A6]">{log.actorRole}</td>
+                      <td className="px-4 py-2 text-[#F12E3B]">{log.action}</td>
+                      <td className="px-4 py-2 text-[#C5CAD3]">
+                        {log.targetType}#{log.targetId || '—'}
+                      </td>
+                      <td className="px-4 py-2 text-[#9299A6]">
+                        {new Date(log.createdAt).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* K. REPORTS EXPORT */}
+          {tab === 'reports' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {[
+                {
+                  title: 'User Directory Report (CSV)',
+                  desc: 'All registered pilots, roles, KYC verification, and segregated balances.',
+                  action: () =>
+                    downloadCsv(
+                      'aviator-x-users.csv',
+                      ['ID', 'Email', 'Name', 'Role', 'Status', 'KYC', 'DemoBalance', 'SandboxKES'],
+                      data.users.map((u) => [
+                        u.id,
+                        u.email,
+                        u.displayName,
+                        u.role,
+                        u.status,
+                        u.kycStatus,
+                        u.demoBalance,
+                        u.sandboxCashBalance,
+                      ]),
+                    ),
+                },
+                {
+                  title: 'M-PESA Reconciliation Report (CSV)',
+                  desc: 'All Daraja STK Push CheckoutRequestIDs, receipts, and settlement statuses.',
+                  action: () =>
+                    downloadCsv(
+                      'aviator-x-mpesa-reconciliation.csv',
+                      ['ID', 'CheckoutRequestID', 'Env', 'Phone', 'AmountKES', 'Receipt', 'Status'],
+                      data.payments.map((p) => [
+                        p.id,
+                        p.checkoutRequestId,
+                        p.environment,
+                        p.phone,
+                        p.amountKes,
+                        p.mpesaReceipt,
+                        p.status,
+                      ]),
+                    ),
+                },
+                {
+                  title: 'Game Performance Report (CSV)',
+                  desc: 'Catalog activity, theoretical RTP, and round counts across all 13 titles.',
+                  action: () =>
+                    downloadCsv(
+                      'aviator-x-games.csv',
+                      ['Slug', 'Name', 'Category', 'Status', 'RTP', 'RoundsPlayed'],
+                      data.games.map((g) => [
+                        g.slug,
+                        g.name,
+                        g.category,
+                        g.status,
+                        g.rtpPercent,
+                        g.totalRoundsPlayed,
+                      ]),
+                    ),
+                },
+                {
+                  title: 'Immutable Audit Trail (CSV)',
+                  desc: 'Role-verified security & administration event log.',
+                  action: () =>
+                    downloadCsv(
+                      'aviator-x-audit-logs.csv',
+                      ['ID', 'Actor', 'Role', 'Action', 'Target', 'Timestamp'],
+                      data.auditLogs.map((l) => [
+                        l.id,
+                        l.actorEmail,
+                        l.actorRole,
+                        l.action,
+                        `${l.targetType}:${l.targetId || ''}`,
+                        l.createdAt,
+                      ]),
+                    ),
+                },
+              ].map((rep) => (
+                <div
+                  key={rep.title}
+                  className="p-5 rounded-xl bg-[#141720] border border-white/10 flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <div className="font-display font-bold text-base text-white">{rep.title}</div>
+                    <p className="text-xs text-[#9299A6] mt-1">{rep.desc}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={rep.action}
+                    className="px-4 py-2 bg-white/5 hover:bg-white/10 text-white text-xs font-semibold rounded-md flex items-center gap-2 self-start cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download CSV</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
