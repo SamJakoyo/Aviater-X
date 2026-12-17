@@ -35,6 +35,25 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
   }
 }
 
+function extractErrorMessage(errField: unknown, fallback: string): string {
+  if (typeof errField === 'string' && errField.trim()) {
+    return errField.trim();
+  }
+  if (errField && typeof errField === 'object') {
+    const obj = errField as { message?: unknown; error?: unknown; code?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return obj.error.trim();
+    }
+    if (typeof obj.code === 'string' && obj.code.trim()) {
+      return obj.code.trim();
+    }
+  }
+  return fallback;
+}
+
 async function postAuthJson(
   endpoint: string,
   payload: Record<string, unknown>,
@@ -67,12 +86,23 @@ async function postAuthJson(
     const { parsed } = await parseJsonSafe<{
       token?: string;
       user?: UserProfile;
-      error?: string;
+      error?: unknown;
+      message?: unknown;
     }>(res);
 
     if (parsed) {
       if (!res.ok) {
-        throw new Error(parsed.error || fallbackError);
+        const extracted = extractErrorMessage(parsed.error ?? parsed.message, fallbackError);
+        if (
+          res.status === 404 &&
+          (extracted.toLowerCase().includes('page could not be found') ||
+            extracted.toLowerCase().includes('not_found'))
+        ) {
+          throw new Error(
+            'Backend API not found on this host (404). Please open the live AI Studio / Cloud Run full-stack URL instead of a static-only deployment.',
+          );
+        }
+        throw new Error(extracted);
       }
       if (!parsed.token || !parsed.user) {
         throw new Error(fallbackError);
@@ -92,7 +122,7 @@ async function postAuthJson(
 
   if (lastStatus === 404) {
     throw new Error(
-      'Authentication server endpoint is unavailable on this URL. Please refresh the page or open the live app server.',
+      'Backend API not found on this host (404). Please open the live AI Studio / Cloud Run full-stack URL instead of a static-only deployment.',
     );
   }
   throw new Error(
