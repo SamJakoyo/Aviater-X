@@ -26,10 +26,12 @@ import {
 import { ensureDatabaseSeeded } from './src/db/seed.ts';
 import { generateReferralCode, getOrCreateUser, logAudit, recordDoubleEntry } from './src/db/repository.ts';
 import {
+  clearSessionCookie,
   hashPassword,
   optionalAuth,
   requireAuth,
   sanitizeUser,
+  setSessionCookie,
   signSessionToken,
   verifyPassword,
   type AuthRequest,
@@ -42,7 +44,9 @@ import {
 } from './src/server/mpesaService.ts';
 import {
   askAviatorAssistant,
+  buildSnapshotFromOdds,
   computeStatisticalOddSignal,
+  extractOddsFromScreenshot,
   generateStatisticalReport,
   predictNextAviatorOdd,
   type HistoricalStatsSnapshot,
@@ -158,7 +162,7 @@ async function resolveAdminUser(req: AuthRequest, allowedRoles?: string[]) {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   // =========================================================================
   // BOOTSTRAP & PUBLIC CATALOG
@@ -251,6 +255,7 @@ async function startServer() {
           name: updated.displayName,
           picture: updated.avatarUrl || undefined,
         });
+        setSessionCookie(res, token);
         res.status(201).json({ token, user: sanitizeUser(updated) });
         return;
       }
@@ -287,6 +292,7 @@ async function startServer() {
         name: created.displayName,
       });
 
+      setSessionCookie(res, token);
       res.status(201).json({ token, user: sanitizeUser(created) });
     } catch (error) {
       console.error('POST /api/auth/register error:', error);
@@ -332,11 +338,17 @@ async function startServer() {
         picture: updated.avatarUrl || undefined,
       });
 
+      setSessionCookie(res, token);
       res.json({ token, user: sanitizeUser(updated) });
     } catch (error) {
       console.error('POST /api/auth/login error:', error);
       res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
     }
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    clearSessionCookie(res);
+    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -923,21 +935,87 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/predict', optionalAuth, async (_req, res) => {
+  const parseCustomOdds = (raw: unknown): number[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((v) => Number(v))
+      .filter((n) => Number.isFinite(n) && n >= 1.0 && n <= 10000)
+      .slice(0, 60);
+  };
+
+  app.post('/api/ai/predict', optionalAuth, async (req, res) => {
     try {
       await ensureDatabaseSeeded();
-      const analytics = await computeHistoricalAnalytics();
-      const snap = aviatorEngine.getSnapshot();
-      const liveRecent = snap.recentCrashes.map((r) => r.crashMultiplier);
-      const mergedSnapshot: HistoricalStatsSnapshot = {
-        ...analytics.snapshot,
-        recentMultipliers: liveRecent.length > 0 ? liveRecent : analytics.snapshot.recentMultipliers,
-      };
-      const prediction = await predictNextAviatorOdd(mergedSnapshot, snap.roundNumber + 1);
-      res.json({ prediction });
+      const customOdds = parseCustomOdds(req.body?.customOdds);
+      const feedLabel =
+        typeof req.body?.feedLabel === 'string' && req.body.feedLabel.trim()
+          ? req.body.feedLabel.trim().slice(0, 64)
+          : customOdds.length >= 2
+            ? 'Betika Kenya Aviator'
+            : 'AVIATOR X Live Feed';
+
+      let targetSnapshot: HistoricalStatsSnapshot;
+      let targetRound: number;
+
+      if (customOdds.length >= 2) {
+        targetSnapshot = buildSnapshotFromOdds(customOdds);
+        targetRound = customOdds.length + 1;
+      } else {
+        const analytics = await computeHistoricalAnalytics();
+        const snap = aviatorEngine.getSnapshot();
+        const liveRecent = snap.recentCrashes.map((r) => r.crashMultiplier);
+        targetSnapshot = {
+          ...analytics.snapshot,
+          recentMultipliers: liveRecent.length > 0 ? liveRecent : analytics.snapshot.recentMultipliers,
+        };
+        targetRound = snap.roundNumber + 1;
+      }
+
+      const prediction = await predictNextAviatorOdd(targetSnapshot, targetRound, feedLabel);
+      res.json({ prediction, snapshot: targetSnapshot });
     } catch (error: unknown) {
       console.error('POST /api/ai/predict error:', error);
       const msg = error instanceof Error ? error.message : 'Unable to run AI odd analysis.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/ai/extract-odds', optionalAuth, async (req, res) => {
+    try {
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+      const mimeType = String(req.body?.mimeType || '').trim().toLowerCase();
+      const rawImage = String(req.body?.imageBase64 || '').trim();
+
+      if (!allowedMimes.has(mimeType)) {
+        res.status(400).json({ error: 'Upload a PNG, JPEG, or WebP screenshot of Betika Aviator.' });
+        return;
+      }
+      if (!rawImage || rawImage.length > 7_500_000) {
+        res.status(400).json({ error: 'Screenshot is empty or exceeds the 5 MB limit.' });
+        return;
+      }
+
+      const cleanBase64 = rawImage.includes(',') ? rawImage.split(',')[1] : rawImage;
+      const odds = await extractOddsFromScreenshot(cleanBase64, mimeType);
+      if (odds.length === 0) {
+        res.status(422).json({
+          error:
+            'No crash multipliers were detected in that screenshot. Make sure the Betika Aviator top odds bar is clearly visible.',
+        });
+        return;
+      }
+
+      const snapshot = buildSnapshotFromOdds(odds);
+      const prediction = await predictNextAviatorOdd(
+        snapshot,
+        odds.length + 1,
+        'Betika Kenya Aviator',
+      );
+      res.json({ odds, snapshot, prediction });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/extract-odds error:', error);
+      const msg =
+        error instanceof Error ? error.message : 'Unable to scan odds from that screenshot.';
       res.status(502).json({ error: msg });
     }
   });
@@ -959,9 +1037,21 @@ async function startServer() {
         return;
       }
 
-      const analytics = await computeHistoricalAnalytics();
-      const answer = await askAviatorAssistant(question, analytics.snapshot);
-      res.json({ answer, analyzedRounds: analytics.snapshot.sampleSize });
+      const customOdds = parseCustomOdds(req.body?.customOdds);
+      const feedLabel =
+        typeof req.body?.feedLabel === 'string' && req.body.feedLabel.trim()
+          ? req.body.feedLabel.trim().slice(0, 64)
+          : customOdds.length >= 2
+            ? 'Betika Kenya Aviator'
+            : 'AVIATOR X Live Feed';
+
+      const snapshot =
+        customOdds.length >= 2
+          ? buildSnapshotFromOdds(customOdds)
+          : (await computeHistoricalAnalytics()).snapshot;
+
+      const answer = await askAviatorAssistant(question, snapshot, feedLabel);
+      res.json({ answer, analyzedRounds: snapshot.sampleSize });
     } catch (error: unknown) {
       console.error('POST /api/ai/ask error:', error);
       const msg = error instanceof Error ? error.message : 'AI Analyst request failed.';
@@ -988,8 +1078,20 @@ async function startServer() {
     try {
       await ensureDatabaseSeeded();
       const reportType = String(req.body?.reportType || 'MULTIPLIER_DISTRIBUTION').slice(0, 64);
-      const analytics = await computeHistoricalAnalytics();
-      const generated = await generateStatisticalReport(reportType, analytics.snapshot);
+      const customOdds = parseCustomOdds(req.body?.customOdds);
+      const feedLabel =
+        typeof req.body?.feedLabel === 'string' && req.body.feedLabel.trim()
+          ? req.body.feedLabel.trim().slice(0, 64)
+          : customOdds.length >= 2
+            ? 'Betika Kenya Aviator'
+            : 'AVIATOR X Live Feed';
+
+      const snapshot =
+        customOdds.length >= 2
+          ? buildSnapshotFromOdds(customOdds)
+          : (await computeHistoricalAnalytics()).snapshot;
+
+      const generated = await generateStatisticalReport(reportType, snapshot, feedLabel);
 
       let userId: number | null = null;
       if (req.user) {
@@ -1004,7 +1106,7 @@ async function startServer() {
           title: generated.title,
           reportType,
           summary: generated.summary,
-          metrics: analytics.snapshot as unknown as Record<string, unknown>,
+          metrics: snapshot as unknown as Record<string, unknown>,
         })
         .returning();
 

@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { X, Mail, Lock, User, Phone, Loader2, AlertCircle } from 'lucide-react';
 import { loginWithEmail, registerWithEmail, signInWithGoogle } from '../lib/firebase.ts';
+import type { UserProfile } from '../types.ts';
 
 interface AuthModalProps {
   open: boolean;
   onClose: () => void;
-  onAuthenticated: () => Promise<void>;
+  onAuthenticated: (authenticatedUser?: UserProfile) => Promise<void>;
 }
 
 export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
@@ -35,20 +36,20 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
 
     setLoading(true);
     try {
-      if (mode === 'register') {
-        await registerWithEmail({
-          email: trimmedEmail,
-          password,
-          displayName: displayName.trim() || undefined,
-          phone: phone.trim() || undefined,
-        });
-      } else {
-        await loginWithEmail({
-          email: trimmedEmail,
-          password,
-        });
-      }
-      await onAuthenticated();
+      const result =
+        mode === 'register'
+          ? await registerWithEmail({
+              email: trimmedEmail,
+              password,
+              displayName: displayName.trim() || undefined,
+              phone: phone.trim() || undefined,
+            })
+          : await loginWithEmail({
+              email: trimmedEmail,
+              password,
+            });
+      await onAuthenticated(result.user);
+      setPassword('');
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
@@ -218,6 +219,37 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>{mode === 'login' ? 'Sign In' : 'Create Account'}</span>
             </button>
+            <p className="text-center text-xs text-[#9299A6]">
+              {mode === 'login' ? (
+                <>
+                  First time here?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setError(null);
+                    }}
+                    className="text-white underline hover:text-[#F12E3B] cursor-pointer"
+                  >
+                    Create an account
+                  </button>
+                </>
+              ) : (
+                <>
+                  Already have an account?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setError(null);
+                    }}
+                    className="text-white underline hover:text-[#F12E3B] cursor-pointer"
+                  >
+                    Sign in instead
+                  </button>
+                </>
+              )}
+            </p>
           </form>
 
           <div className="flex items-center gap-3 text-[11px] text-[#9299A6]">

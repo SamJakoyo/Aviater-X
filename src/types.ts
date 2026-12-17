@@ -234,4 +234,5 @@ export interface NextOddPrediction {
   };
   generatedAt: string;
   source: 'AI' | 'STATISTICAL';
+  feedLabel?: string;
 }

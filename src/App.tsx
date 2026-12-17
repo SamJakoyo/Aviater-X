@@ -101,33 +101,20 @@ export default function App() {
     }
   }, []);
 
-  const fetchBootstrap = useCallback(async () => {
-    try {
-      const res = await authFetch('/api/bootstrap');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data.compliance) setCompliance(data.compliance);
-      if (data.promotions) setPromotions(data.promotions);
-      if (data.content?.faqs?.items) setFaqs(data.content.faqs.items);
-      if (data.aviator) setAviator(data.aviator);
-      if (data.user) setUser(data.user);
-    } catch (err) {
-      console.error('Bootstrap fetch failed:', err);
-    }
-  }, []);
-
   const refreshUserAccount = useCallback(async () => {
-    if (!auth.currentUser && !getSessionToken()) {
-      setUser(null);
-      setBets([]);
-      setPayments([]);
-      setLedger([]);
-      setNotifications([]);
-      setReferralsList([]);
-      return;
-    }
     try {
       const res = await authFetch('/api/me');
+      if (res.status === 401) {
+        if (!getSessionToken() && !auth.currentUser) {
+          setUser(null);
+          setBets([]);
+          setPayments([]);
+          setLedger([]);
+          setNotifications([]);
+          setReferralsList([]);
+        }
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       setUser(data.user);
@@ -141,16 +128,32 @@ export default function App() {
     }
   }, []);
 
-  // Initial bootstrap + Firebase Auth subscription
+  const fetchBootstrap = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/bootstrap');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.compliance) setCompliance(data.compliance);
+      if (data.promotions) setPromotions(data.promotions);
+      if (data.content?.faqs?.items) setFaqs(data.content.faqs.items);
+      if (data.aviator) setAviator(data.aviator);
+      if (data.user) {
+        setUser(data.user);
+        void refreshUserAccount();
+      }
+    } catch (err) {
+      console.error('Bootstrap fetch failed:', err);
+    }
+  }, [refreshUserAccount]);
+
+  // Initial bootstrap + Firebase Auth subscription (never clear cookie-backed sessions when Firebase user is null)
   useEffect(() => {
     void fetchBootstrap();
     void fetchAnalytics();
 
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser || getSessionToken()) {
+      if (fbUser) {
         void refreshUserAccount();
-      } else {
-        setUser(null);
       }
     });
     return () => unsub();
@@ -374,7 +377,12 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
-        onAuthenticated={refreshUserAccount}
+        onAuthenticated={async (authenticatedUser) => {
+          if (authenticatedUser) {
+            setUser(authenticatedUser);
+          }
+          await refreshUserAccount();
+        }}
       />
     </div>
   );
