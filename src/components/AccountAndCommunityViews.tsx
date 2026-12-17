@@ -43,6 +43,7 @@ interface AccountViewsProps {
   onSignIn: () => void;
   onSignOut: () => void;
   onOpenDeposit: () => void;
+  onOpenWithdraw: () => void;
   onRefreshUser: () => Promise<void>;
 }
 
@@ -59,6 +60,7 @@ export default function AccountAndCommunityViews({
   onSignIn,
   onSignOut,
   onOpenDeposit,
+  onOpenWithdraw,
   onRefreshUser,
 }: AccountViewsProps) {
   const [copied, setCopied] = useState(false);
@@ -624,13 +626,22 @@ export default function AccountAndCommunityViews({
                     <div className="font-mono font-bold text-2xl tabular-nums text-[#16A34A]">
                       KSh {user.sandboxCashBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                     </div>
-                    <button
-                      type="button"
-                      onClick={onOpenDeposit}
-                      className="text-xs font-semibold text-[#16A34A] hover:text-white cursor-pointer"
-                    >
-                      + M-PESA STK Push
-                    </button>
+                    <div className="flex items-center gap-3 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={onOpenDeposit}
+                        className="text-xs font-semibold text-[#16A34A] hover:text-white cursor-pointer"
+                      >
+                        + Deposit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenWithdraw}
+                        className="text-xs font-semibold text-[#F12E3B] hover:text-white cursor-pointer"
+                      >
+                        Withdraw
+                      </button>
+                    </div>
                   </div>
 
                   <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-2">

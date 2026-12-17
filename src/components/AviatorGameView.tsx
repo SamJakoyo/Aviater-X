@@ -26,6 +26,7 @@ interface AviatorGameViewProps {
   onGuestBalanceChange: (delta: number) => void;
   onRefreshUser: () => Promise<void>;
   onOpenDeposit: () => void;
+  onOpenWithdraw: () => void;
   onOpenAnalyzer: () => void;
   onSendChat: (text: string) => void;
   guestId: string;
@@ -340,6 +341,7 @@ export default function AviatorGameView({
   onGuestBalanceChange,
   onRefreshUser,
   onOpenDeposit,
+  onOpenWithdraw,
   onOpenAnalyzer,
   onSendChat,
   guestId,
@@ -654,6 +656,16 @@ export default function AviatorGameView({
             >
               + Deposit
             </button>
+
+            {accountType === 'SANDBOX_CASH' && (
+              <button
+                type="button"
+                onClick={onOpenWithdraw}
+                className="px-3 py-1 rounded-full bg-[#2C2D30] hover:bg-[#3A3C40] border border-white/15 text-white text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Withdraw
+              </button>
+            )}
 
             <button
               type="button"

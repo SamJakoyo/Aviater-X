@@ -133,6 +133,18 @@ export interface PaymentTx {
   createdAt: string;
 }
 
+export interface WithdrawalRecord {
+  id: number;
+  referenceCode: string;
+  phone: string;
+  grossAmountKes: number;
+  taxAmountKes?: number;
+  netPayoutKes?: number;
+  processingWindow: string;
+  status: 'PROCESSING' | 'COMPLETED' | 'REJECTED';
+  createdAt: string;
+}
+
 export interface LedgerEntry {
   id: number;
   entryGroupId: string;

@@ -3,7 +3,7 @@ import http from 'http';
 import path from 'path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { count, desc, eq, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, sql } from 'drizzle-orm';
 import * as dotenv from 'dotenv';
 
 import { db } from './src/db/index.ts';
@@ -22,6 +22,7 @@ import {
   supportTickets,
   users,
   walletLedger,
+  withdrawalRequests,
 } from './src/db/schema.ts';
 import { ensureDatabaseSeeded } from './src/db/seed.ts';
 import { generateReferralCode, getOrCreateUser, logAudit, recordDoubleEntry } from './src/db/repository.ts';
@@ -371,7 +372,7 @@ async function startServer() {
         avatarUrl: req.user!.picture,
       });
 
-      const [userBets, userPayments, userLedger, userNotifs, userReferrals] = await Promise.all([
+      const [userBets, userPayments, userWithdrawals, userLedger, userNotifs, userReferrals] = await Promise.all([
         db
           .select()
           .from(gameBets)
@@ -384,6 +385,20 @@ async function startServer() {
           .where(eq(paymentTransactions.userId, user.id))
           .orderBy(desc(paymentTransactions.createdAt))
           .limit(30),
+        db
+          .select({
+            id: withdrawalRequests.id,
+            referenceCode: withdrawalRequests.referenceCode,
+            phone: withdrawalRequests.phone,
+            grossAmountKes: withdrawalRequests.grossAmountKes,
+            processingWindow: withdrawalRequests.processingWindow,
+            status: withdrawalRequests.status,
+            createdAt: withdrawalRequests.createdAt,
+          })
+          .from(withdrawalRequests)
+          .where(eq(withdrawalRequests.userId, user.id))
+          .orderBy(desc(withdrawalRequests.createdAt))
+          .limit(20),
         db
           .select()
           .from(walletLedger)
@@ -416,6 +431,7 @@ async function startServer() {
         user: sanitizeUser(user),
         bets: userBets,
         payments: userPayments,
+        withdrawals: userWithdrawals,
         ledger: userLedger,
         notifications: userNotifs,
         referrals: userReferrals,
@@ -880,6 +896,137 @@ async function startServer() {
     }
   });
 
+  app.post('/api/payments/withdraw', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const user = await getOrCreateUser({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+      });
+
+      if (user.status !== 'ACTIVE') {
+        res.status(403).json({ error: `Account is currently ${user.status.toLowerCase()}.` });
+        return;
+      }
+
+      const rawPhone = String(req.body?.phone || '').replace(/[\s\-+]/g, '');
+      let normalizedPhone = '';
+      if (/^254[17]\d{8}$/.test(rawPhone)) normalizedPhone = rawPhone;
+      else if (/^0[17]\d{8}$/.test(rawPhone)) normalizedPhone = `254${rawPhone.slice(1)}`;
+      else if (/^[17]\d{8}$/.test(rawPhone)) normalizedPhone = `254${rawPhone}`;
+
+      if (!normalizedPhone) {
+        res.status(400).json({
+          error: 'Enter a valid Kenyan M-PESA phone number (e.g. 0712345678 or 254712345678).',
+        });
+        return;
+      }
+
+      const amountKes = Number(req.body?.amountKes);
+      if (!Number.isFinite(amountKes) || amountKes < 1500) {
+        res.status(400).json({ error: 'Minimum withdrawal is KSh 1,500.' });
+        return;
+      }
+      if (amountKes > 500000) {
+        res.status(400).json({ error: 'Maximum single withdrawal is KSh 500,000.' });
+        return;
+      }
+
+      const grossAmountKes = Number(amountKes.toFixed(2));
+      const taxAmountKes = Number((grossAmountKes * 0.3).toFixed(2));
+      const netPayoutKes = Number((grossAmountKes - taxAmountKes).toFixed(2));
+      const referenceCode = `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const entryGroupId = `LED-WD-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+      const result = await db.transaction(async (tx) => {
+        // Atomic conditional debit prevents concurrent double-spend race conditions
+        const [debitedUser] = await tx
+          .update(users)
+          .set({
+            sandboxCashBalance: sql`${users.sandboxCashBalance} - ${grossAmountKes}`,
+          })
+          .where(and(eq(users.id, user.id), gte(users.sandboxCashBalance, grossAmountKes)))
+          .returning({ bal: users.sandboxCashBalance });
+
+        if (!debitedUser) {
+          return null;
+        }
+
+        const balanceAfter = Number(debitedUser.bal.toFixed(2));
+
+        await tx.insert(walletLedger).values([
+          {
+            userId: user.id,
+            entryGroupId,
+            accountType: 'SANDBOX_CASH',
+            direction: 'DEBIT',
+            amount: grossAmountKes,
+            balanceAfter,
+            referenceType: 'WITHDRAWAL',
+            referenceId: referenceCode,
+            description: `M-PESA Withdrawal Request (${referenceCode})`,
+          },
+          {
+            userId: null,
+            entryGroupId,
+            accountType: 'HOUSE_SETTLEMENT',
+            direction: 'CREDIT',
+            amount: grossAmountKes,
+            balanceAfter: 0,
+            referenceType: 'WITHDRAWAL',
+            referenceId: referenceCode,
+            description: `Withdrawal settlement hold (${referenceCode})`,
+          },
+        ]);
+
+        const [created] = await tx
+          .insert(withdrawalRequests)
+          .values({
+            userId: user.id,
+            referenceCode,
+            phone: normalizedPhone,
+            grossAmountKes,
+            taxAmountKes,
+            netPayoutKes,
+            processingWindow: '3-5 hours',
+            status: 'PROCESSING',
+          })
+          .returning();
+
+        await tx.insert(notifications).values({
+          userId: user.id,
+          title: 'Withdrawal Submitted',
+          message: `Withdrawal ${referenceCode} for KSh ${grossAmountKes.toLocaleString()} to ${normalizedPhone} is processing (3–5 hours).`,
+          category: 'PAYMENT',
+        });
+
+        return { created, balanceAfter };
+      });
+
+      if (!result) {
+        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
+        return;
+      }
+
+      res.status(201).json({
+        withdrawal: {
+          id: result.created.id,
+          referenceCode: result.created.referenceCode,
+          phone: result.created.phone,
+          grossAmountKes: result.created.grossAmountKes,
+          processingWindow: result.created.processingWindow,
+          status: result.created.status,
+          createdAt: result.created.createdAt,
+        },
+        balanceAfter: result.balanceAfter,
+      });
+    } catch (error) {
+      console.error('POST /api/payments/withdraw error:', error);
+      res.status(500).json({ error: 'Unable to submit withdrawal request right now.' });
+    }
+  });
+
   app.get('/api/payments/history', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await getOrCreateUser({ uid: req.user!.uid, email: req.user!.email ?? '' });
@@ -1085,6 +1232,7 @@ async function startServer() {
         allGames,
         recentRounds,
         allPayments,
+        allWithdrawals,
         allPromos,
         allReferrals,
         allReports,
@@ -1098,6 +1246,7 @@ async function startServer() {
         db.select().from(games).orderBy(games.id),
         db.select().from(gameRounds).orderBy(desc(gameRounds.roundNumber)).limit(30),
         db.select().from(paymentTransactions).orderBy(desc(paymentTransactions.createdAt)).limit(50),
+        db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(50),
         db.select().from(promotionalCampaigns).orderBy(promotionalCampaigns.id),
         db.select().from(referrals).orderBy(desc(referrals.createdAt)).limit(50),
         db.select().from(aiReports).orderBy(desc(aiReports.createdAt)).limit(20),
@@ -1131,6 +1280,7 @@ async function startServer() {
         games: allGames.filter((g) => g.slug === 'aviator-x'),
         rounds: recentRounds,
         payments: allPayments,
+        withdrawals: allWithdrawals,
         promotions: allPromos,
         referrals: allReferrals,
         aiReports: allReports,
@@ -1142,6 +1292,84 @@ async function startServer() {
     } catch (error) {
       console.error('GET /api/admin/overview error:', error);
       res.status(500).json({ error: 'Unable to load Control Center data.' });
+    }
+  });
+
+  app.patch('/api/admin/withdrawals/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const admin = await resolveAdminUser(req, ['FINANCE_ADMIN', 'SUPER_ADMIN']);
+      if (!admin) {
+        res.status(403).json({ error: 'Finance or Super Administrator permissions required.' });
+        return;
+      }
+      const targetId = Number(req.params.id);
+      const nextStatus = String(req.body?.status || '').toUpperCase();
+      if (!Number.isFinite(targetId) || !['COMPLETED', 'REJECTED'].includes(nextStatus)) {
+        res.status(400).json({ error: 'Status must be COMPLETED or REJECTED.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(withdrawalRequests)
+        .where(eq(withdrawalRequests.id, targetId));
+      if (!existing) {
+        res.status(404).json({ error: 'Withdrawal request not found.' });
+        return;
+      }
+      if (existing.status !== 'PROCESSING') {
+        res.status(400).json({ error: `Withdrawal is already ${existing.status}.` });
+        return;
+      }
+
+      const [updated] = await db
+        .update(withdrawalRequests)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(withdrawalRequests.id, targetId))
+        .returning();
+
+      if (nextStatus === 'REJECTED') {
+        await recordDoubleEntry({
+          userId: existing.userId,
+          accountType: 'SANDBOX_CASH',
+          direction: 'CREDIT',
+          amount: existing.grossAmountKes,
+          referenceType: 'WITHDRAWAL_REFUND',
+          referenceId: existing.referenceCode,
+          description: `Refund for rejected withdrawal ${existing.referenceCode}`,
+        });
+      }
+
+      await db.insert(notifications).values({
+        userId: existing.userId,
+        title: nextStatus === 'COMPLETED' ? 'Withdrawal Completed' : 'Withdrawal Reversed',
+        message:
+          nextStatus === 'COMPLETED'
+            ? `Your withdrawal ${existing.referenceCode} has been processed to ${existing.phone}.`
+            : `Withdrawal ${existing.referenceCode} was reversed and KSh ${existing.grossAmountKes.toLocaleString()} returned to your Real balance.`,
+        category: 'PAYMENT',
+      });
+
+      await logAudit({
+        actorUserId: admin.id,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: `ADMIN_WITHDRAWAL_${nextStatus}`,
+        targetType: 'withdrawal_requests',
+        targetId: String(targetId),
+        details: {
+          referenceCode: existing.referenceCode,
+          grossAmountKes: existing.grossAmountKes,
+          taxAmountKes: existing.taxAmountKes,
+          netPayoutKes: existing.netPayoutKes,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.json({ withdrawal: updated });
+    } catch (error) {
+      console.error('PATCH /api/admin/withdrawals/:id error:', error);
+      res.status(500).json({ error: 'Unable to update withdrawal status.' });
     }
   });
 

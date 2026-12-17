@@ -35,6 +35,7 @@ interface DashboardViewProps {
   guestDemoBalance: number;
   onNavigate: (view: NavView) => void;
   onOpenDeposit: () => void;
+  onOpenWithdraw: () => void;
   onSignIn: () => void;
 }
 
@@ -59,6 +60,7 @@ export default function DashboardView({
   guestDemoBalance,
   onNavigate,
   onOpenDeposit,
+  onOpenWithdraw,
   onSignIn,
 }: DashboardViewProps) {
   const [activeMinutes, setActiveMinutes] = useState(14);
@@ -159,13 +161,22 @@ export default function DashboardView({
               <div className="font-mono font-bold text-[#28A909] text-sm tabular-nums">
                 KSh {(user ? user.sandboxCashBalance : guestDemoBalance).toLocaleString()}
               </div>
-              <button
-                type="button"
-                onClick={onOpenDeposit}
-                className="w-full mt-1 py-1.5 rounded-md bg-[#28A909] hover:bg-[#31C20D] text-white font-semibold cursor-pointer"
-              >
-                + Deposit KES
-              </button>
+              <div className="grid grid-cols-2 gap-1.5 mt-1">
+                <button
+                  type="button"
+                  onClick={onOpenDeposit}
+                  className="py-1.5 rounded-md bg-[#28A909] hover:bg-[#31C20D] text-white font-semibold cursor-pointer"
+                >
+                  Deposit
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenWithdraw}
+                  className="py-1.5 rounded-md bg-white/10 hover:bg-white/15 text-white font-semibold cursor-pointer"
+                >
+                  Withdraw
+                </button>
+              </div>
             </div>
           </aside>
 

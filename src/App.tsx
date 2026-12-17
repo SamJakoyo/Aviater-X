@@ -9,6 +9,7 @@ import AIIntelligenceView from './components/AIIntelligenceView.tsx';
 import AccountAndCommunityViews from './components/AccountAndCommunityViews.tsx';
 import AdminControlCenter from './components/AdminControlCenter.tsx';
 import MpesaDepositModal from './components/MpesaDepositModal.tsx';
+import WithdrawalModal from './components/WithdrawalModal.tsx';
 import AuthModal from './components/AuthModal.tsx';
 import type {
   AnalyticsSummary,
@@ -21,6 +22,7 @@ import type {
   PaymentTx,
   PromoCampaign,
   UserProfile,
+  WithdrawalRecord,
 } from './types.ts';
 
 const INITIAL_AVIATOR: AviatorSnapshot = {
@@ -38,6 +40,7 @@ const INITIAL_AVIATOR: AviatorSnapshot = {
 export default function App() {
   const [activeView, setActiveView] = useState<NavView>('home');
   const [depositOpen, setDepositOpen] = useState(false);
+  const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -50,6 +53,7 @@ export default function App() {
   // Authenticated user records
   const [bets, setBets] = useState<GameBetRecord[]>([]);
   const [payments, setPayments] = useState<PaymentTx[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [referralsList, setReferralsList] = useState<
@@ -109,6 +113,7 @@ export default function App() {
           setUser(null);
           setBets([]);
           setPayments([]);
+          setWithdrawals([]);
           setLedger([]);
           setNotifications([]);
           setReferralsList([]);
@@ -120,6 +125,7 @@ export default function App() {
       setUser(data.user);
       setBets(data.bets || []);
       setPayments(data.payments || []);
+      setWithdrawals(data.withdrawals || []);
       setLedger(data.ledger || []);
       setNotifications(data.notifications || []);
       setReferralsList(data.referrals || []);
@@ -256,6 +262,7 @@ export default function App() {
     setUser(null);
     setBets([]);
     setPayments([]);
+    setWithdrawals([]);
     setLedger([]);
     setNotifications([]);
     setReferralsList([]);
@@ -301,6 +308,7 @@ export default function App() {
           guestDemoBalance={guestDemoBalance}
           onNavigate={handleNavigate}
           onOpenDeposit={() => setDepositOpen(true)}
+          onOpenWithdraw={() => setWithdrawOpen(true)}
           onSignIn={handleOpenSignIn}
         />
       )}
@@ -315,6 +323,7 @@ export default function App() {
           guestDemoBalance={guestDemoBalance}
           onNavigate={handleNavigate}
           onOpenDeposit={() => setDepositOpen(true)}
+          onOpenWithdraw={() => setWithdrawOpen(true)}
           onSignIn={handleOpenSignIn}
         />
       )}
@@ -327,6 +336,7 @@ export default function App() {
           onGuestBalanceChange={handleGuestBalanceChange}
           onRefreshUser={refreshUserAccount}
           onOpenDeposit={() => setDepositOpen(true)}
+          onOpenWithdraw={() => setWithdrawOpen(true)}
           onOpenAnalyzer={() => handleNavigate('ai')}
           onSendChat={handleSendChat}
           guestId={guestId}
@@ -360,6 +370,7 @@ export default function App() {
           onSignIn={handleOpenSignIn}
           onSignOut={handleSignOut}
           onOpenDeposit={() => setDepositOpen(true)}
+          onOpenWithdraw={() => setWithdrawOpen(true)}
           onRefreshUser={refreshUserAccount}
         />
       )}
@@ -370,6 +381,15 @@ export default function App() {
         open={depositOpen}
         onClose={() => setDepositOpen(false)}
         user={user}
+        onSignIn={handleOpenSignIn}
+        onBalanceUpdated={refreshUserAccount}
+      />
+
+      <WithdrawalModal
+        open={withdrawOpen}
+        onClose={() => setWithdrawOpen(false)}
+        user={user}
+        withdrawals={withdrawals}
         onSignIn={handleOpenSignIn}
         onBalanceUpdated={refreshUserAccount}
       />

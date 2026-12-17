@@ -140,6 +140,29 @@ export const paymentTransactions = pgTable(
   ],
 );
 
+export const withdrawalRequests = pgTable(
+  'withdrawal_requests',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    referenceCode: text('reference_code').notNull().unique(),
+    phone: text('phone').notNull(),
+    grossAmountKes: doublePrecision('gross_amount_kes').notNull(),
+    taxAmountKes: doublePrecision('tax_amount_kes').notNull(),
+    netPayoutKes: doublePrecision('net_payout_kes').notNull(),
+    processingWindow: text('processing_window').notNull().default('3-5 hours'),
+    status: text('status').notNull().default('PROCESSING'), // PROCESSING | COMPLETED | REJECTED
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('withdrawal_req_user_idx').on(table.userId),
+    index('withdrawal_req_status_idx').on(table.status),
+  ],
+);
+
 export const walletLedger = pgTable(
   'wallet_ledger',
   {

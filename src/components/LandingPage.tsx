@@ -32,6 +32,7 @@ interface LandingPageProps {
   guestDemoBalance: number;
   onNavigate: (view: NavView) => void;
   onOpenDeposit: () => void;
+  onOpenWithdraw: () => void;
   onSignIn: () => void;
 }
 
@@ -50,6 +51,7 @@ export default function LandingPage({
   guestDemoBalance,
   onNavigate,
   onOpenDeposit,
+  onOpenWithdraw,
   onSignIn,
 }: LandingPageProps) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -273,6 +275,7 @@ export default function LandingPage({
               guestDemoBalance={guestDemoBalance}
               onNavigate={(v) => onNavigate(v)}
               onOpenDeposit={onOpenDeposit}
+              onOpenWithdraw={onOpenWithdraw}
               onSignIn={onSignIn}
             />
           </div>

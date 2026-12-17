@@ -25,6 +25,7 @@ import type {
   PaymentTx,
   PromoCampaign,
   UserProfile,
+  WithdrawalRecord,
 } from '../types.ts';
 
 type AdminTab =
@@ -78,6 +79,7 @@ interface AdminOverviewData {
     startedAt: string;
   }[];
   payments: PaymentTx[];
+  withdrawals?: WithdrawalRecord[];
   promotions: PromoCampaign[];
   referrals: {
     id: number;
@@ -264,6 +266,20 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
       flash('Network error saving hedging factor.');
     } finally {
       setSavingHedging(false);
+    }
+  };
+
+  const updateWithdrawalStatus = async (id: number, status: 'COMPLETED' | 'REJECTED') => {
+    const res = await authFetch(`/api/admin/withdrawals/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      flash(`Withdrawal marked ${status} & recorded in audit log.`);
+      await fetchOverview();
+    } else {
+      flash(json.error || 'Could not update withdrawal.');
     }
   };
 
@@ -844,6 +860,73 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
                         <td className="px-4 py-2.5 font-sans font-semibold">{p.status}</td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                  Real Account Withdrawals (30% Withholding Breakdown · 3–5h Window)
+                </div>
+                <table className="w-full text-xs text-left font-mono tabular-nums">
+                  <thead className="bg-[#080A10] text-[#9299A6] font-sans">
+                    <tr>
+                      <th className="px-4 py-2.5">Ref</th>
+                      <th className="px-4 py-2.5">Phone</th>
+                      <th className="px-4 py-2.5 text-right">Requested</th>
+                      <th className="px-4 py-2.5 text-right">30% Withholding</th>
+                      <th className="px-4 py-2.5 text-right">Net Payout</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {(data.withdrawals || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-5 text-center text-[#9299A6] font-sans">
+                          No withdrawal requests yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      (data.withdrawals || []).map((w) => (
+                        <tr key={w.id}>
+                          <td className="px-4 py-2.5 text-white">{w.referenceCode}</td>
+                          <td className="px-4 py-2.5">{w.phone}</td>
+                          <td className="px-4 py-2.5 text-right text-white">
+                            KSh {w.grossAmountKes.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-[#F12E3B]">
+                            KSh {(w.taxAmountKes ?? w.grossAmountKes * 0.3).toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-[#16A34A] font-bold">
+                            KSh {(w.netPayoutKes ?? w.grossAmountKes * 0.7).toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2.5 font-sans font-semibold">{w.status}</td>
+                          <td className="px-4 py-2.5 text-right space-x-1.5 font-sans">
+                            {w.status === 'PROCESSING' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void updateWithdrawalStatus(w.id, 'COMPLETED')}
+                                  className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] hover:bg-[#16A34A]/30 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void updateWithdrawalStatus(w.id, 'REJECTED')}
+                                  className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Reject
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-[#9299A6]">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
