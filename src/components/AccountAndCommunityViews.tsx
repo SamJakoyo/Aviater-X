@@ -219,7 +219,7 @@ export default function AccountAndCommunityViews({
                   Game History & Accounting Ledger
                 </h1>
                 <p className="text-sm text-[#9299A6] mt-1">
-                  Immutable double-entry ledger, settled rounds, and M-PESA Daraja sandbox transactions.
+                  Immutable double-entry ledger, settled rounds, and M-PESA transactions.
                 </p>
               </div>
               {user && (
@@ -590,14 +590,14 @@ export default function AccountAndCommunityViews({
             {!user ? (
               <div className="p-10 rounded-xl bg-[#141720] border border-white/10 text-center space-y-4">
                 <p className="text-sm text-[#C5CAD3]">
-                  Sign in with Google to sync your cross-platform AVIATOR X profile, segregated wallets, and M-PESA Daraja sandbox deposits.
+                  Sign in to sync your cross-platform AVIATOR X profile, wallets, and M-PESA Real deposits.
                 </p>
                 <button
                   type="button"
                   onClick={onSignIn}
                   className="px-6 py-3 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-sm font-semibold rounded-md cursor-pointer"
                 >
-                  Sign In with Google
+                  Sign In
                 </button>
               </div>
             ) : (
@@ -620,7 +620,7 @@ export default function AccountAndCommunityViews({
                   </div>
 
                   <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-2">
-                    <div className="text-xs text-[#9299A6]">M-PESA Sandbox KES</div>
+                    <div className="text-xs text-[#9299A6]">Real KES Balance</div>
                     <div className="font-mono font-bold text-2xl tabular-nums text-[#16A34A]">
                       KSh {user.sandboxCashBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                     </div>
@@ -811,7 +811,7 @@ export default function AccountAndCommunityViews({
                     className="w-full px-3 py-2.5 bg-[#080A10] border border-white/15 rounded-md text-sm text-white"
                   >
                     <option value="GENERAL">General Inquiry</option>
-                    <option value="MPESA_SANDBOX">M-PESA Sandbox</option>
+                    <option value="MPESA_SANDBOX">M-PESA Real Deposits</option>
                     <option value="COMPLIANCE">Compliance / Self-Exclusion</option>
                     <option value="TECHNICAL">Technical Issue</option>
                   </select>

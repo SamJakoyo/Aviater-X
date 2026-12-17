@@ -394,7 +394,7 @@ export class AviatorEngine {
           ok: false,
           error:
             params.accountType === 'SANDBOX_CASH'
-              ? 'Insufficient Sandbox KES balance. Deposit via M-PESA STK Push or switch to Demo Credits.'
+              ? 'Insufficient Real KES balance. Deposit via M-PESA STK Push or switch to Demo Credits.'
               : 'Insufficient Demo Credits. Use Free Demo Top-Up in your wallet.',
         };
       }

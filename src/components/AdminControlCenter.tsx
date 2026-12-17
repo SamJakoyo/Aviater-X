@@ -398,7 +398,7 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
                   { label: 'Registered Users', val: data.kpis.totalUsers },
                   { label: 'Active Games', val: `${data.kpis.activeGames}/${data.kpis.totalGames}` },
                   { label: 'Settled Bets', val: data.kpis.totalBets },
-                  { label: 'Sandbox KES Deposited', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
+                  { label: 'Real KES Deposited', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
                   { label: 'Completed STK Pushes', val: data.kpis.completedPayments },
                   { label: 'Failed STK Pushes', val: data.kpis.failedPayments },
                   { label: 'AI Reports Archived', val: data.kpis.totalAiReports },
@@ -442,7 +442,7 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
                       <th className="px-4 py-2.5">Role</th>
                       <th className="px-4 py-2.5">Status</th>
                       <th className="px-4 py-2.5">KYC</th>
-                      <th className="px-4 py-2.5 text-right">Sandbox KES</th>
+                      <th className="px-4 py-2.5 text-right">Real KES</th>
                       <th className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -959,7 +959,7 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
                   action: () =>
                     downloadCsv(
                       'aviator-x-users.csv',
-                      ['ID', 'Email', 'Name', 'Role', 'Status', 'KYC', 'DemoBalance', 'SandboxKES'],
+                      ['ID', 'Email', 'Name', 'Role', 'Status', 'KYC', 'DemoBalance', 'RealKES'],
                       data.users.map((u) => [
                         u.id,
                         u.email,

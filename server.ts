@@ -631,7 +631,7 @@ async function startServer() {
         uid = user.uid;
         displayName = user.displayName;
       } else if (accountType === 'SANDBOX_CASH') {
-        res.status(401).json({ error: 'Sign in to wager with your M-PESA Sandbox KES balance.' });
+        res.status(401).json({ error: 'Sign in to wager with your Real KES balance.' });
         return;
       } else {
         uid = String(req.body?.guestId || 'guest-session');

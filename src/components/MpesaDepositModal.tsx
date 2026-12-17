@@ -186,7 +186,7 @@ export default function MpesaDepositModal({
           ) : (
             <>
               <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-[#080A10] border border-white/10">
-                <span className="text-xs text-[#9299A6]">M-PESA Balance</span>
+                <span className="text-xs text-[#9299A6]">Real Balance</span>
                 <span className="font-mono font-bold text-base text-[#28A909] tabular-nums">
                   KSh {user.sandboxCashBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                 </span>

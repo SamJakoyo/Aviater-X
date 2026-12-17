@@ -449,7 +449,7 @@ export default function AviatorGameView({
       if (!user && cfg.stake > guestDemoBalance) {
         setNotice({
           type: 'err',
-          text: 'Insufficient guest demo credits. Sign in for persistent wallet & M-PESA Sandbox top-ups.',
+          text: 'Insufficient guest demo credits. Sign in for persistent wallet & M-PESA Real top-ups.',
         });
         return;
       }
@@ -621,7 +621,7 @@ export default function AviatorGameView({
                   if (!user) {
                     setNotice({
                       type: 'err',
-                      text: 'Sign in and deposit via M-PESA Sandbox to play with Sandbox KES.',
+                      text: 'Sign in and deposit via M-PESA to play with Real KES.',
                     });
                     return;
                   }
@@ -633,7 +633,7 @@ export default function AviatorGameView({
                     : 'text-[#8E939D] hover:text-white'
                 }`}
               >
-                M-PESA Sandbox
+                Real
               </button>
             </div>
           </div>
@@ -1055,7 +1055,7 @@ export default function AviatorGameView({
 
               {/* Subtle Top-Left Round Info */}
               <div className="absolute top-3 left-3.5 z-10 text-[11px] font-mono text-[#8E939D] tabular-nums pointer-events-none">
-                #{aviator.roundNumber} · {accountType === 'SANDBOX_CASH' ? 'M-PESA Sandbox' : 'Fun Mode'}
+                #{aviator.roundNumber} · {accountType === 'SANDBOX_CASH' ? 'Real Mode' : 'Fun Mode'}
               </div>
 
               {/* Center Live Multiplier / Waiting Propeller / Flew Away Display */}
@@ -1386,7 +1386,7 @@ export default function AviatorGameView({
                 </div>
               </div>
               <p className="text-[11px] text-[#8E939D] leading-relaxed">
-                Every round crash point is cryptographically committed via SHA-256 on the server before takeoff. Demonstration &amp; M-PESA Daraja Sandbox credits are strictly segregated from future regulated accounts.
+                Every round crash point is cryptographically committed via SHA-256 on the server before takeoff. Demo credits and Real KES wallets are tracked on separate double-entry ledgers.
               </p>
               <button
                 type="button"
