@@ -4,7 +4,6 @@ import {
   Home,
   LayoutDashboard,
   Plane,
-  Gamepad2,
   BrainCircuit,
   User,
   ShieldCheck,
@@ -61,7 +60,6 @@ export default function Navbar({
 
   return (
     <>
-      {/* Top Bar — Clean 3-Zone Aviation Navigation matching AVIATOR X Mockup */}
       <header className="sticky top-0 z-40 h-16 bg-[#080A10]/95 border-b border-white/10">
         <div className="max-w-[1440px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
           {/* Zone 1: Signature Italic AVIATOR X Logo */}
@@ -86,7 +84,7 @@ export default function Navbar({
             </span>
           </button>
 
-          {/* Zone 2: 5 concise single-line nav links */}
+          {/* Zone 2: Focused Aviator + Analyzer Navigation */}
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#C5CAD3]">
             <button
               type="button"
@@ -123,14 +121,14 @@ export default function Navbar({
             </button>
             <button
               type="button"
-              onClick={() => go('crash')}
+              onClick={() => go('ai')}
               className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
-                activeView === 'crash' || activeView === 'casino'
+                activeView === 'ai'
                   ? 'text-white border-[#F12E3B]'
                   : 'border-transparent hover:text-white'
               }`}
             >
-              Games
+              Aviator Analyzer
             </button>
 
             <div className="relative" ref={dropdownRef}>
@@ -138,14 +136,14 @@ export default function Navbar({
                 type="button"
                 onClick={() => setMoreOpen((v) => !v)}
                 className={`flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
-                  ['ai', 'history', 'promotions', 'referrals', 'profile', 'support', 'admin'].includes(
+                  ['history', 'promotions', 'referrals', 'profile', 'support', 'admin'].includes(
                     activeView,
                   )
                     ? 'text-white border-[#F12E3B]'
                     : 'border-transparent hover:text-white'
                 }`}
               >
-                <span>Platform</span>
+                <span>Account</span>
                 <ChevronDown className="w-4 h-4" />
               </button>
 
@@ -153,19 +151,11 @@ export default function Navbar({
                 <div className="absolute right-0 mt-3 w-56 bg-[#111522] border border-white/10 rounded-xl shadow-2xl py-1.5 z-50">
                   <button
                     type="button"
-                    onClick={() => go('ai')}
+                    onClick={() => go('history')}
                     className="w-full px-4 py-2.5 text-left text-sm text-[#C5CAD3] hover:text-white hover:bg-white/5 flex items-center gap-2.5 cursor-pointer"
                   >
-                    <BrainCircuit className="w-4 h-4 text-[#9299A6]" />
-                    <span>AI Intelligence</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => go('casino')}
-                    className="w-full px-4 py-2.5 text-left text-sm text-[#C5CAD3] hover:text-white hover:bg-white/5 flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <Gamepad2 className="w-4 h-4 text-[#9299A6]" />
-                    <span>Casino Lounge</span>
+                    <History className="w-4 h-4 text-[#9299A6]" />
+                    <span>Game History</span>
                   </button>
                   <button
                     type="button"
@@ -185,19 +175,11 @@ export default function Navbar({
                   </button>
                   <button
                     type="button"
-                    onClick={() => go('history')}
-                    className="w-full px-4 py-2.5 text-left text-sm text-[#C5CAD3] hover:text-white hover:bg-white/5 flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <History className="w-4 h-4 text-[#9299A6]" />
-                    <span>Game History</span>
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => go('profile')}
                     className="w-full px-4 py-2.5 text-left text-sm text-[#C5CAD3] hover:text-white hover:bg-white/5 flex items-center gap-2.5 cursor-pointer"
                   >
                     <User className="w-4 h-4 text-[#9299A6]" />
-                    <span>Account & Wallet</span>
+                    <span>Profile &amp; Wallet</span>
                   </button>
                   <button
                     type="button"
@@ -231,7 +213,7 @@ export default function Navbar({
               <button
                 type="button"
                 onClick={onOpenDeposit}
-                className="px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-[#F12E3B] to-[#C81928] hover:from-[#FF3A48] hover:to-[#DC1E2E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-[0_0_18px_rgba(241,46,59,0.35)]"
+                className="px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-[#28A909] to-[#1D8406] hover:brightness-110 rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-[0_0_16px_rgba(40,169,9,0.3)]"
               >
                 Deposit KES
               </button>
@@ -241,26 +223,25 @@ export default function Navbar({
                 onClick={onSignIn}
                 className="px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-[#F12E3B] to-[#C81928] hover:from-[#FF3A48] hover:to-[#DC1E2E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-[0_0_18px_rgba(241,46,59,0.35)]"
               >
-                Sign Up
+                Sign In
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* Mobile Bottom Navigation matching Mobile Mockup (Home, Aviator, Games, AI Lab, Profile) */}
+      {/* Mobile Bottom Navigation */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#080A10]/95 border-t border-white/10 grid grid-cols-5">
         {(
           [
             { id: 'home', label: 'Home', Icon: Home },
             { id: 'aviator', label: 'Aviator', Icon: Plane },
-            { id: 'crash', label: 'Games', Icon: Gamepad2 },
+            { id: 'ai', label: 'Analyzer', Icon: BrainCircuit },
             { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
             { id: 'profile', label: 'Profile', Icon: User },
           ] as const
         ).map(({ id, label, Icon }) => {
-          const active =
-            activeView === id || (id === 'crash' && activeView === 'casino');
+          const active = activeView === id;
           return (
             <button
               key={id}

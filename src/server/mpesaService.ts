@@ -10,7 +10,7 @@ import {
 import { logAudit, recordDoubleEntry } from '../db/repository.ts';
 import { aviatorEngine } from './aviatorEngine.ts';
 
-const MIN_DEPOSIT_KES = 100;
+const MIN_DEPOSIT_KES = 10;
 const MAX_DEPOSIT_KES = 70000;
 
 // Ephemeral HMAC key for verifying sandbox callback signatures

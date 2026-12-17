@@ -2,8 +2,6 @@ export type NavView =
   | 'home'
   | 'dashboard'
   | 'aviator'
-  | 'crash'
-  | 'casino'
   | 'ai'
   | 'history'
   | 'promotions'
@@ -216,4 +214,24 @@ export interface GameBetRecord {
   payout: number;
   status: string;
   createdAt: string;
+}
+
+export interface NextOddPrediction {
+  roundTarget: number;
+  estimatedOdd: number;
+  safeCashout: number;
+  oddRange: string;
+  confidenceScore: number;
+  riskLevel: 'LOW' | 'MODERATE' | 'HIGH';
+  signalLabel: string;
+  reasoning: string;
+  probabilities: {
+    over1_5x: number;
+    over2x: number;
+    over3x: number;
+    over5x: number;
+    over10x: number;
+  };
+  generatedAt: string;
+  source: 'AI' | 'STATISTICAL';
 }

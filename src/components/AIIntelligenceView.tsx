@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -10,13 +10,31 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
-import { Send, FileText, Download, Loader2, ShieldAlert, RefreshCw } from 'lucide-react';
+import {
+  Send,
+  FileText,
+  Download,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  Target,
+  TrendingUp,
+  Plane,
+  Activity,
+} from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { AIReportItem, AnalyticsSummary } from '../types.ts';
+import type {
+  AIReportItem,
+  AnalyticsSummary,
+  AviatorSnapshot,
+  NextOddPrediction,
+} from '../types.ts';
 
 interface AIIntelligenceViewProps {
+  aviator: AviatorSnapshot;
   analytics: AnalyticsSummary | null;
   onRefreshAnalytics: () => Promise<void>;
+  onNavigateToAviator: () => void;
 }
 
 interface QAItem {
@@ -25,19 +43,31 @@ interface QAItem {
 }
 
 const STARTER_PROMPTS = [
-  'Summarize volatility and distribution across recent Aviator rounds.',
-  'Why is the median crash multiplier lower than the mean?',
-  'Explain how provably fair SHA-256 round seeds prevent manipulation.',
+  'What safe cashout odd fits the last 15 Aviator rounds?',
+  'Analyze the current streak of low crashes under 2.00x.',
+  'How volatile have recent Aviator flights been?',
 ];
 
+function getTierColor(m: number) {
+  if (m >= 10) return 'text-[#C017B4]';
+  if (m >= 2) return 'text-[#913EF8]';
+  return 'text-[#34B4FF]';
+}
+
 export default function AIIntelligenceView({
+  aviator,
   analytics,
   onRefreshAnalytics,
+  onNavigateToAviator,
 }: AIIntelligenceViewProps) {
+  const [prediction, setPrediction] = useState<NextOddPrediction | null>(null);
+  const [predicting, setPredicting] = useState(false);
+  const [predictError, setPredictError] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<QAItem[]>([
     {
       role: 'assistant',
-      text: 'Welcome to the AVIATOR X AI Intelligence Centre. Ask me about historical multiplier distributions, volatility, provably fair mechanics, or platform features. Note: historical statistics never predict future independent rounds.',
+      text: 'Welcome to the AVIATOR X Odd Analyzer. Click "Run AI Next-Odd Prediction" above for a live next-round odd estimate, or ask me about current streaks, volatility, and cashout strategies.',
     },
   ]);
   const [question, setQuestion] = useState('');
@@ -47,6 +77,43 @@ export default function AIIntelligenceView({
   const [reports, setReports] = useState<AIReportItem[]>([]);
   const [reportType, setReportType] = useState('MULTIPLIER_DISTRIBUTION');
   const [generatingReport, setGeneratingReport] = useState(false);
+
+  const fetchLiveSignal = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/predict');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.prediction) setPrediction(data.prediction);
+      }
+    } catch {
+      // Quiet retry on next round
+    }
+  }, []);
+
+  const handleRunAiPredict = async () => {
+    setPredicting(true);
+    setPredictError(null);
+    try {
+      const res = await authFetch('/api/ai/predict', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setPredictError(data.error || 'Could not run AI odd analysis.');
+        return;
+      }
+      if (data.prediction) {
+        setPrediction(data.prediction);
+      }
+    } catch {
+      setPredictError('Network error running AI odd analysis.');
+    } finally {
+      setPredicting(false);
+    }
+  };
+
+  // Refresh statistical signal whenever a new round starts
+  useEffect(() => {
+    void fetchLiveSignal();
+  }, [aviator.roundNumber, fetchLiveSignal]);
 
   const loadReports = async () => {
     try {
@@ -84,7 +151,7 @@ export default function AIIntelligenceView({
       }
       setMessages((prev) => [...prev, { role: 'assistant', text: data.answer }]);
     } catch {
-      setAiError('Network error reaching AI Intelligence service.');
+      setAiError('Network error reaching Aviator Analyzer.');
     } finally {
       setAsking(false);
     }
@@ -115,7 +182,7 @@ export default function AIIntelligenceView({
 
   const downloadReport = (report: AIReportItem) => {
     const content = [
-      `AVIATOR X — HISTORICAL STATISTICAL REPORT`,
+      `AVIATOR X — ROUND ANALYZER REPORT`,
       `Title: ${report.title}`,
       `Type: ${report.reportType}`,
       `Generated: ${new Date(report.createdAt).toLocaleString()}`,
@@ -125,56 +192,246 @@ export default function AIIntelligenceView({
       `Metrics Snapshot:`,
       JSON.stringify(report.metrics, null, 2),
       ``,
-      `DISCLAIMER: Historical statistics do not predict future independent rounds.`,
+      `NOTE: Statistical estimates are probabilistic guidance based on historical telemetry; each round uses an independent cryptographic seed.`,
     ].join('\n');
 
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `aviator-x-report-${report.id}.txt`;
+    a.download = `aviator-x-analyzer-${report.id}.txt`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
+  const probRows = prediction
+    ? [
+        { label: '1.50x+', value: prediction.probabilities.over1_5x, color: 'bg-[#34B4FF]' },
+        { label: '2.00x+', value: prediction.probabilities.over2x, color: 'bg-[#28A909]' },
+        { label: '3.00x+', value: prediction.probabilities.over3x, color: 'bg-[#913EF8]' },
+        { label: '5.00x+', value: prediction.probabilities.over5x, color: 'bg-amber-400' },
+        { label: '10.00x+', value: prediction.probabilities.over10x, color: 'bg-[#C017B4]' },
+      ]
+    : [];
+
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] text-white pb-20 md:pb-12">
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 space-y-8">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 space-y-7">
+        {/* Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
-            <h1 className="font-display font-bold text-3xl text-white">
-              AVIATOR X AI Intelligence Centre
+            <div className="text-xs font-semibold tracking-[0.18em] uppercase text-[#F12E3B]">
+              Live Flight Telemetry &amp; AI Signal Engine
+            </div>
+            <h1 className="font-display font-bold text-3xl text-white mt-1">
+              Aviator Odd Analyzer
             </h1>
             <p className="text-sm text-[#9299A6] mt-1">
-              Historical round telemetry, frequency distributions, Gemini statistical assistant, and downloadable audit reports.
+              Real-time next-odd estimation, safe cashout targets, streak volatility, and AI round analysis.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void onRefreshAnalytics()}
-            className="px-4 py-2 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-md text-xs font-semibold text-[#C5CAD3] flex items-center gap-2 self-start cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Refresh Telemetry</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                void onRefreshAnalytics();
+                void fetchLiveSignal();
+              }}
+              className="px-3.5 py-2 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-lg text-xs font-semibold text-[#C5CAD3] flex items-center gap-2 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Sync Rounds</span>
+            </button>
+            <button
+              type="button"
+              onClick={onNavigateToAviator}
+              className="px-4 py-2 bg-[#F12E3B] hover:bg-[#D9202D] rounded-lg text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
+            >
+              <Plane className="w-3.5 h-3.5" />
+              <span>Open Aviator Arena</span>
+            </button>
+          </div>
         </div>
 
-        {/* Compliance Clarity Strip */}
-        <div className="p-4 rounded-lg bg-[#141720] border border-white/10 flex items-start gap-3 text-xs text-[#C5CAD3]">
-          <ShieldAlert className="w-4 h-4 text-[#F12E3B] shrink-0 mt-0.5" />
-          <p>
-            <strong className="text-white">Historical Analysis Only:</strong> All charts, averages, medians, and AI summaries reflect past completed rounds stored in PostgreSQL. Because every round uses an independent SHA-256 cryptographic seed, past outcomes cannot predict or guarantee future multipliers.
-          </p>
-        </div>
+        {/* LIVE NEXT-ODD PREDICTOR CONSOLE */}
+        <section className="rounded-2xl bg-gradient-to-br from-[#141929] via-[#111522] to-[#0B0E17] border border-[#F12E3B]/35 p-5 sm:p-6 space-y-5 shadow-[0_0_40px_rgba(241,46,59,0.12)]">
+          {/* Live Recent Sequence Ribbon */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/10">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Activity className="w-4 h-4 text-[#F12E3B]" />
+              <span className="font-semibold text-white">
+                Live Round #{aviator.roundNumber}
+              </span>
+              <span className="text-[#9299A6] font-mono tabular-nums">
+                {aviator.phase === 'FLYING'
+                  ? `Flying ${aviator.multiplier.toFixed(2)}x`
+                  : aviator.phase === 'BETTING'
+                    ? `Next takeoff in ${(aviator.countdownMs / 1000).toFixed(1)}s`
+                    : `Crashed @ ${aviator.multiplier.toFixed(2)}x`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              {aviator.recentCrashes.slice(0, 12).map((item) => (
+                <span
+                  key={`${item.roundNumber}-${item.crashedAt}`}
+                  className={`px-2 py-0.5 rounded-full bg-[#080A10] border border-white/10 text-[11px] font-mono font-bold tabular-nums whitespace-nowrap shrink-0 ${getTierColor(
+                    item.crashMultiplier,
+                  )}`}
+                >
+                  {item.crashMultiplier.toFixed(2)}x
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {predictError && (
+            <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white">
+              {predictError}
+            </div>
+          )}
+
+          {/* Main Prediction Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* Left: Big Next Odd Estimate */}
+            <div className="lg:col-span-5 rounded-xl bg-[#080A10] border border-white/10 p-5 flex flex-col justify-between gap-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-xs text-[#9299A6]">
+                    Target Round #{prediction ? prediction.roundTarget : aviator.roundNumber + 1}
+                  </div>
+                  <div className="font-display font-bold text-base text-white mt-0.5">
+                    Estimated Next Odd
+                  </div>
+                </div>
+                <span className="text-xs font-semibold text-[#F12E3B]">
+                  {prediction?.signalLabel || 'Analyzing'}
+                </span>
+              </div>
+
+              <div className="text-center py-2">
+                <div className="font-display font-black italic text-6xl text-white tabular-nums drop-shadow-[0_0_24px_rgba(241,46,59,0.45)]">
+                  {prediction ? `${prediction.estimatedOdd.toFixed(2)}x` : '—'}
+                </div>
+                <div className="text-xs text-[#C5CAD3] mt-2 font-mono tabular-nums">
+                  Expected Band: <span className="text-white font-bold">{prediction?.oddRange || '—'}</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 text-center">
+                <div className="p-2.5 rounded-lg bg-[#141720] border border-white/10">
+                  <div className="text-[11px] text-[#9299A6]">Safe Exit</div>
+                  <div className="font-mono font-bold text-base text-[#28A909] tabular-nums mt-0.5">
+                    {prediction ? `${prediction.safeCashout.toFixed(2)}x` : '—'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#141720] border border-white/10">
+                  <div className="text-[11px] text-[#9299A6]">Confidence</div>
+                  <div className="font-mono font-bold text-base text-white tabular-nums mt-0.5">
+                    {prediction ? `${prediction.confidenceScore}%` : '—'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#141720] border border-white/10">
+                  <div className="text-[11px] text-[#9299A6]">Risk Level</div>
+                  <div
+                    className={`font-display font-bold text-sm mt-1 ${
+                      prediction?.riskLevel === 'LOW'
+                        ? 'text-[#28A909]'
+                        : prediction?.riskLevel === 'HIGH'
+                          ? 'text-[#F12E3B]'
+                          : 'text-amber-400'
+                    }`}
+                  >
+                    {prediction?.riskLevel || '—'}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={predicting}
+                onClick={handleRunAiPredict}
+                className="w-full py-3 rounded-xl bg-gradient-to-r from-[#E51E2E] via-[#F12E3B] to-[#C81625] hover:brightness-110 disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-[0_0_24px_rgba(241,46,59,0.4)] cursor-pointer"
+              >
+                {predicting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Running AI Odd Prediction...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    <span>Run AI Next-Odd Prediction</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Right: Probability Meters + AI Reasoning */}
+            <div className="lg:col-span-7 flex flex-col justify-between gap-4">
+              <div className="rounded-xl bg-[#080A10] border border-white/10 p-5 space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-display font-bold text-sm text-white">
+                    <Target className="w-4 h-4 text-[#F12E3B]" />
+                    <span>Odd Threshold Hit-Rate Probabilities</span>
+                  </div>
+                  <span className="text-[11px] text-[#9299A6]">
+                    Based on live recent sequence
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {probRows.map((row) => (
+                    <div key={row.label} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+                        <span className="text-[#C5CAD3] font-semibold">{row.label}</span>
+                        <span className="text-white font-bold">{row.value}%</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${row.color} transition-all duration-500`}
+                          style={{ width: `${Math.max(4, Math.min(100, row.value))}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#080A10] border border-white/10 p-5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <TrendingUp className="w-4 h-4 text-[#28A909]" />
+                    <span>
+                      {prediction?.source === 'AI' ? 'AI Pattern Breakdown' : 'Live Statistical Breakdown'}
+                    </span>
+                  </div>
+                  {prediction && (
+                    <span className="text-[11px] font-mono text-[#9299A6]">
+                      Updated {new Date(prediction.generatedAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm text-[#C5CAD3] leading-relaxed">
+                  {prediction?.reasoning ||
+                    'Syncing latest crash sequence to calculate volatility and target cashout thresholds...'}
+                </p>
+                <p className="text-[11px] text-[#9299A6] pt-1">
+                  Statistical &amp; AI guidance only — each Aviator round is generated from an independent SHA-256 seed, so always play responsibly.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
 
         {/* KPI Metrics Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           {[
-            { label: 'Sample Size', value: analytics ? `${analytics.sampleSize} rounds` : '—' },
-            { label: 'Historical Mean', value: analytics ? `${analytics.mean.toFixed(2)}x` : '—' },
-            { label: 'Historical Median', value: analytics ? `${analytics.median.toFixed(2)}x` : '—' },
+            { label: 'Analyzed Rounds', value: analytics ? `${analytics.sampleSize}` : '—' },
+            { label: 'Mean Odd', value: analytics ? `${analytics.mean.toFixed(2)}x` : '—' },
+            { label: 'Median Odd', value: analytics ? `${analytics.median.toFixed(2)}x` : '—' },
             { label: 'Volatility (StdDev)', value: analytics ? `${analytics.stdDev.toFixed(2)}x` : '—' },
-            { label: 'Peak Multiplier', value: analytics ? `${analytics.maxMultiplier.toFixed(2)}x` : '—', accent: true },
+            { label: 'Highest Odd', value: analytics ? `${analytics.maxMultiplier.toFixed(2)}x` : '—', accent: true },
           ].map((kpi) => (
             <div key={kpi.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
               <div className="text-xs text-[#9299A6]">{kpi.label}</div>
@@ -192,15 +449,13 @@ export default function AIIntelligenceView({
         {/* Charts Row */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-7 p-5 rounded-xl bg-[#141720] border border-white/10 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="font-display font-bold text-lg text-white">
-                  Historical Multiplier & Rolling Average
-                </h2>
-                <p className="text-xs text-[#9299A6]">Last 30 completed flights (capped scale for legibility)</p>
-              </div>
+            <div>
+              <h2 className="font-display font-bold text-lg text-white">
+                Crash Multiplier Trend &amp; Rolling Average
+              </h2>
+              <p className="text-xs text-[#9299A6]">Last 30 completed Aviator flights</p>
             </div>
-            <div className="h-[260px] w-full">
+            <div className="h-[250px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={analytics?.trendSeries || []}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
@@ -219,7 +474,7 @@ export default function AIIntelligenceView({
                     stroke="#F12E3B"
                     fill="#F12E3B"
                     fillOpacity={0.18}
-                    name="Crash Point"
+                    name="Crash Odd"
                   />
                   <Area
                     type="monotone"
@@ -237,11 +492,11 @@ export default function AIIntelligenceView({
           <div className="lg:col-span-5 p-5 rounded-xl bg-[#141720] border border-white/10 space-y-4">
             <div>
               <h2 className="font-display font-bold text-lg text-white">
-                Frequency Distribution
+                Odd Band Frequency
               </h2>
-              <p className="text-xs text-[#9299A6]">Percentage of historical rounds per multiplier band</p>
+              <p className="text-xs text-[#9299A6]">Distribution of completed rounds per odd range</p>
             </div>
-            <div className="h-[260px] w-full">
+            <div className="h-[250px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={analytics?.buckets || []}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
@@ -261,14 +516,13 @@ export default function AIIntelligenceView({
           </div>
         </div>
 
-        {/* AI Gaming Assistant + Statistical Report Generator */}
+        {/* AI Assistant + Report Generator */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* AI Assistant Chat */}
-          <div className="lg:col-span-7 rounded-xl bg-[#141720] border border-white/10 flex flex-col h-[500px] overflow-hidden">
+          <div className="lg:col-span-7 rounded-xl bg-[#141720] border border-white/10 flex flex-col h-[460px] overflow-hidden">
             <div className="px-5 py-4 border-b border-white/10">
-              <h2 className="font-display font-bold text-lg text-white">AI Gaming Assistant</h2>
+              <h2 className="font-display font-bold text-lg text-white">Aviator AI Analyst</h2>
               <p className="text-xs text-[#9299A6]">
-                Grounded on live PostgreSQL flight telemetry · Explains odds, distributions & platform mechanics
+                Ask about live streaks, odd probabilities, or auto-cashout strategy
               </p>
             </div>
 
@@ -292,7 +546,7 @@ export default function AIIntelligenceView({
               {asking && (
                 <div className="flex items-center gap-2 text-xs text-[#9299A6]">
                   <Loader2 className="w-4 h-4 animate-spin text-[#F12E3B]" />
-                  <span>Analyzing historical round telemetry...</span>
+                  <span>Analyzing Aviator round data...</span>
                 </div>
               )}
               {aiError && (
@@ -327,7 +581,7 @@ export default function AIIntelligenceView({
                 type="text"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Ask a statistical or platform question..."
+                placeholder="Ask about next odd range or streaks..."
                 className="flex-1 px-3.5 py-2.5 text-sm bg-[#141720] border border-white/15 rounded-md text-white focus:outline-none focus:border-[#F12E3B]"
               />
               <button
@@ -341,15 +595,14 @@ export default function AIIntelligenceView({
             </form>
           </div>
 
-          {/* Downloadable Report Generator */}
           <div className="lg:col-span-5 rounded-xl bg-[#141720] border border-white/10 p-5 flex flex-col justify-between space-y-5">
             <div className="space-y-4">
               <div>
                 <h2 className="font-display font-bold text-lg text-white">
-                  Statistical Report Generator
+                  Odd Analysis Reports
                 </h2>
                 <p className="text-xs text-[#9299A6] mt-0.5">
-                  Generate and archive structured historical telemetry reports to PostgreSQL
+                  Generate and download structured Aviator statistical briefings
                 </p>
               </div>
 
@@ -359,9 +612,9 @@ export default function AIIntelligenceView({
                   onChange={(e) => setReportType(e.target.value)}
                   className="flex-1 px-3 py-2 text-xs bg-[#080A10] border border-white/15 rounded-md text-white focus:outline-none focus:border-[#F12E3B]"
                 >
-                  <option value="MULTIPLIER_DISTRIBUTION">Multiplier Distribution Report</option>
-                  <option value="VOLATILITY_AUDIT">Historical Volatility Audit</option>
-                  <option value="PLATFORM_ENGAGEMENT">Platform Engagement Summary</option>
+                  <option value="MULTIPLIER_DISTRIBUTION">Odd Distribution Report</option>
+                  <option value="VOLATILITY_AUDIT">Streak &amp; Volatility Audit</option>
+                  <option value="CASHOUT_STRATEGY">Safe Cashout Analysis</option>
                 </select>
                 <button
                   type="button"
@@ -378,10 +631,10 @@ export default function AIIntelligenceView({
                 </button>
               </div>
 
-              <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
+              <div className="space-y-3 max-h-[300px] overflow-y-auto pr-1">
                 {reports.length === 0 ? (
                   <div className="p-6 text-center text-xs text-[#9299A6] bg-[#080A10] rounded-lg border border-white/5">
-                    No archived reports yet. Click Generate to build your first statistical briefing.
+                    No reports yet. Click Generate to build an Aviator odd briefing.
                   </div>
                 ) : (
                   reports.map((rep) => (

@@ -24,8 +24,16 @@ import {
   walletLedger,
 } from './src/db/schema.ts';
 import { ensureDatabaseSeeded } from './src/db/seed.ts';
-import { getOrCreateUser, logAudit, recordDoubleEntry } from './src/db/repository.ts';
-import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { generateReferralCode, getOrCreateUser, logAudit, recordDoubleEntry } from './src/db/repository.ts';
+import {
+  hashPassword,
+  optionalAuth,
+  requireAuth,
+  sanitizeUser,
+  signSessionToken,
+  verifyPassword,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import { aviatorEngine } from './src/server/aviatorEngine.ts';
 import {
   createMpesaStkPush,
@@ -34,7 +42,9 @@ import {
 } from './src/server/mpesaService.ts';
 import {
   askAviatorAssistant,
+  computeStatisticalOddSignal,
   generateStatisticalReport,
+  predictNextAviatorOdd,
   type HistoricalStatsSnapshot,
 } from './src/server/geminiService.ts';
 
@@ -181,8 +191,8 @@ async function startServer() {
       }
 
       res.json({
-        user: currentUser,
-        games: catalog,
+        user: sanitizeUser(currentUser),
+        games: catalog.filter((g) => g.slug === 'aviator-x'),
         compliance: complianceRows[0] ?? null,
         content: contentMap,
         promotions: promos,
@@ -191,6 +201,141 @@ async function startServer() {
     } catch (error) {
       console.error('Bootstrap error:', error);
       res.status(500).json({ error: 'Unable to load platform state. Please retry.' });
+    }
+  });
+
+  // =========================================================================
+  // EMAIL & PASSWORD AUTHENTICATION (SERVER-VERIFIED SCRYPT + SIGNED BEARER)
+  // =========================================================================
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      const displayName = String(req.body?.displayName || '').trim().slice(0, 48);
+      const phone = String(req.body?.phone || '').trim().slice(0, 20) || null;
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+        return;
+      }
+
+      const existing = await db.select().from(users).where(eq(users.email, email));
+      const hashed = hashPassword(password);
+
+      if (existing.length > 0) {
+        const u = existing[0];
+        if (u.passwordHash) {
+          res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+          return;
+        }
+        // Existing Google-created account setting a password for the first time
+        const [updated] = await db
+          .update(users)
+          .set({
+            passwordHash: hashed,
+            displayName: displayName || u.displayName,
+            phone: phone || u.phone,
+            lastLoginAt: new Date(),
+          })
+          .where(eq(users.id, u.id))
+          .returning();
+
+        const token = signSessionToken({
+          uid: updated.uid,
+          email: updated.email,
+          name: updated.displayName,
+          picture: updated.avatarUrl || undefined,
+        });
+        res.status(201).json({ token, user: sanitizeUser(updated) });
+        return;
+      }
+
+      const uid = `local_${crypto.randomBytes(12).toString('hex')}`;
+      const isInitialAdmin = email === 'samjakoyo26@gmail.com';
+      const [created] = await db
+        .insert(users)
+        .values({
+          uid,
+          email,
+          passwordHash: hashed,
+          displayName: displayName || email.split('@')[0] || 'Pilot',
+          phone,
+          role: isInitialAdmin ? 'SUPER_ADMIN' : 'USER',
+          referralCode: generateReferralCode(uid),
+          demoBalance: 10000,
+          sandboxCashBalance: 0,
+          promoCreditBalance: 0,
+          expiredPromoBalance: 0,
+        })
+        .returning();
+
+      await db.insert(notifications).values({
+        userId: created.id,
+        title: 'Welcome to AVIATOR X',
+        message: 'Your account is active. You can deposit via M-PESA and use the live Aviator Odd Analyzer.',
+        category: 'SYSTEM',
+      });
+
+      const token = signSessionToken({
+        uid: created.uid,
+        email: created.email,
+        name: created.displayName,
+      });
+
+      res.status(201).json({ token, user: sanitizeUser(created) });
+    } catch (error) {
+      console.error('POST /api/auth/register error:', error);
+      res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+
+      const [found] = await db.select().from(users).where(eq(users.email, email));
+      if (!found || !found.passwordHash || !verifyPassword(password, found.passwordHash)) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+
+      if (found.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'This account is suspended. Contact support for assistance.' });
+        return;
+      }
+
+      const [updated] = await db
+        .update(users)
+        .set({
+          role: email === 'samjakoyo26@gmail.com' ? 'SUPER_ADMIN' : found.role,
+          lastLoginAt: new Date(),
+        })
+        .where(eq(users.id, found.id))
+        .returning();
+
+      const token = signSessionToken({
+        uid: updated.uid,
+        email: updated.email,
+        name: updated.displayName,
+        picture: updated.avatarUrl || undefined,
+      });
+
+      res.json({ token, user: sanitizeUser(updated) });
+    } catch (error) {
+      console.error('POST /api/auth/login error:', error);
+      res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
     }
   });
 
@@ -249,7 +394,7 @@ async function startServer() {
       ]);
 
       res.json({
-        user,
+        user: sanitizeUser(user),
         bets: userBets,
         payments: userPayments,
         ledger: userLedger,
@@ -322,7 +467,7 @@ async function startServer() {
         });
       }
 
-      res.json({ user: updated });
+      res.json({ user: sanitizeUser(updated) });
     } catch (error) {
       console.error('PATCH /api/me failed:', error);
       res.status(500).json({ error: 'Unable to update profile.' });
@@ -752,11 +897,48 @@ async function startServer() {
         buckets: data.buckets,
         trendSeries: data.trendSeries,
         recentRounds: data.recentRounds,
-        popularGames: data.popularGames,
+        popularGames: data.popularGames.filter((g) => g.slug === 'aviator-x'),
       });
     } catch (error) {
       console.error('GET /api/analytics/summary error:', error);
       res.status(500).json({ error: 'Unable to compute round telemetry.' });
+    }
+  });
+
+  app.get('/api/ai/predict', async (_req, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const analytics = await computeHistoricalAnalytics();
+      const snap = aviatorEngine.getSnapshot();
+      const liveRecent = snap.recentCrashes.map((r) => r.crashMultiplier);
+      const mergedSnapshot: HistoricalStatsSnapshot = {
+        ...analytics.snapshot,
+        recentMultipliers: liveRecent.length > 0 ? liveRecent : analytics.snapshot.recentMultipliers,
+      };
+      const prediction = computeStatisticalOddSignal(mergedSnapshot, snap.roundNumber + 1);
+      res.json({ prediction });
+    } catch (error) {
+      console.error('GET /api/ai/predict error:', error);
+      res.status(500).json({ error: 'Unable to compute next-odd signal.' });
+    }
+  });
+
+  app.post('/api/ai/predict', optionalAuth, async (_req, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const analytics = await computeHistoricalAnalytics();
+      const snap = aviatorEngine.getSnapshot();
+      const liveRecent = snap.recentCrashes.map((r) => r.crashMultiplier);
+      const mergedSnapshot: HistoricalStatsSnapshot = {
+        ...analytics.snapshot,
+        recentMultipliers: liveRecent.length > 0 ? liveRecent : analytics.snapshot.recentMultipliers,
+      };
+      const prediction = await predictNextAviatorOdd(mergedSnapshot, snap.roundNumber + 1);
+      res.json({ prediction });
+    } catch (error: unknown) {
+      console.error('POST /api/ai/predict error:', error);
+      const msg = error instanceof Error ? error.message : 'Unable to run AI odd analysis.';
+      res.status(502).json({ error: msg });
     }
   });
 
@@ -926,8 +1108,8 @@ async function startServer() {
           openTickets: allTickets.filter((t) => t.status === 'OPEN').length,
         },
         engineHealth: aviatorEngine.getHealth(),
-        users: allUsers,
-        games: allGames,
+        users: allUsers.map((u) => sanitizeUser(u)),
+        games: allGames.filter((g) => g.slug === 'aviator-x'),
         rounds: recentRounds,
         payments: allPayments,
         promotions: allPromos,
@@ -985,7 +1167,7 @@ async function startServer() {
         ipAddress: req.ip,
       });
 
-      res.json({ user: updated });
+      res.json({ user: sanitizeUser(updated) });
     } catch (error) {
       console.error('PATCH /api/admin/users/:id error:', error);
       res.status(500).json({ error: 'Unable to update user.' });

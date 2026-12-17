@@ -11,14 +11,13 @@ import {
   Clock,
   X,
   MessageSquare,
-  Box,
-  Monitor,
   Trophy,
+  BrainCircuit,
+  Sparkles,
 } from 'lucide-react';
-import Aviator3DScene from './Aviator3DScene.tsx';
 import { authFetch } from '../lib/firebase.ts';
 import { soundEngine } from '../lib/audio.ts';
-import type { AviatorSnapshot, UserProfile } from '../types.ts';
+import type { AviatorSnapshot, NextOddPrediction, UserProfile } from '../types.ts';
 
 interface AviatorGameViewProps {
   aviator: AviatorSnapshot;
@@ -27,6 +26,7 @@ interface AviatorGameViewProps {
   onGuestBalanceChange: (delta: number) => void;
   onRefreshUser: () => Promise<void>;
   onOpenDeposit: () => void;
+  onOpenAnalyzer: () => void;
   onSendChat: (text: string) => void;
   guestId: string;
 }
@@ -340,11 +340,11 @@ export default function AviatorGameView({
   onGuestBalanceChange,
   onRefreshUser,
   onOpenDeposit,
+  onOpenAnalyzer,
   onSendChat,
   guestId,
 }: AviatorGameViewProps) {
   const [accountType, setAccountType] = useState<'DEMO' | 'SANDBOX_CASH'>('DEMO');
-  const [stageMode, setStageMode] = useState<'betika2d' | '3d'>('betika2d');
   const [muted, setMuted] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'all' | 'mine' | 'top' | 'chat'>('all');
@@ -354,6 +354,21 @@ export default function AviatorGameView({
   const [showFairModal, setShowFairModal] = useState(false);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const [showHistoryPopover, setShowHistoryPopover] = useState(false);
+  const [showAnalyzerBar, setShowAnalyzerBar] = useState(true);
+  const [liveSignal, setLiveSignal] = useState<NextOddPrediction | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/ai/predict')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.prediction) setLiveSignal(data.prediction);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [aviator.roundNumber]);
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const prevPhaseRef = useRef(aviator.phase);
@@ -640,31 +655,19 @@ export default function AviatorGameView({
               + Deposit
             </button>
 
-            {/* Stage Mode Switch: Authentic Betika 2D Canvas (default) vs 3D Three.js */}
-            <div className="hidden sm:flex items-center p-0.5 rounded-full bg-[#111214] border border-[#2C2D30] text-[11px]">
-              <button
-                type="button"
-                onClick={() => setStageMode('betika2d')}
-                className={`px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer ${
-                  stageMode === 'betika2d' ? 'bg-[#E50539] text-white' : 'text-[#8E939D] hover:text-white'
-                }`}
-                title="Exact Betika Aviator 2D Flight Canvas"
-              >
-                <Monitor className="w-3 h-3" />
-                <span>2D</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode('3d')}
-                className={`px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer ${
-                  stageMode === '3d' ? 'bg-[#E50539] text-white' : 'text-[#8E939D] hover:text-white'
-                }`}
-                title="Interactive Three.js 3D Flight View"
-              >
-                <Box className="w-3 h-3" />
-                <span>3D</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setShowAnalyzerBar((v) => !v)}
+              className={`px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 border transition-colors whitespace-nowrap cursor-pointer ${
+                showAnalyzerBar
+                  ? 'bg-[#38BDF8]/15 border-[#38BDF8]/60 text-[#38BDF8]'
+                  : 'bg-[#111214] border-[#2C2D30] text-[#C5CAD3] hover:text-white'
+              }`}
+              title="Toggle Live Next-Odd Analyzer"
+            >
+              <BrainCircuit className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Odd Analyzer</span>
+            </button>
 
             <button
               type="button"
@@ -981,21 +984,60 @@ export default function AviatorGameView({
               )}
             </div>
 
-            {/* MAIN FLIGHT STAGE (Betika 2D Authentic Canvas or 3D Three.js) */}
+            {/* LIVE ODD ANALYZER SIGNAL STRIP */}
+            {showAnalyzerBar && liveSignal && (
+              <div className="px-3.5 py-2 rounded-xl bg-[#141929] border border-[#38BDF8]/35 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="flex items-center gap-1.5 font-bold text-[#38BDF8]">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Next Odd Signal (#{liveSignal.roundTarget}):</span>
+                  </span>
+                  <span className="font-mono font-black text-sm text-white tabular-nums">
+                    {liveSignal.estimatedOdd.toFixed(2)}x
+                  </span>
+                  <span className="text-[#9299A6] font-mono tabular-nums">
+                    Band {liveSignal.oddRange}
+                  </span>
+                  <span className="text-[#28A909] font-mono font-bold tabular-nums">
+                    Safe Exit {liveSignal.safeCashout.toFixed(2)}x
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateSlot(1, {
+                        mode: 'AUTO',
+                        autoCashoutEnabled: true,
+                        autoCashoutAt: liveSignal.safeCashout.toFixed(2),
+                      });
+                      setNotice({
+                        type: 'ok',
+                        text: `Applied ${liveSignal.safeCashout.toFixed(2)}x safe exit to Panel 1 Auto Cash Out.`,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-full bg-[#28A909]/20 hover:bg-[#28A909]/35 border border-[#28A909]/50 text-[#86EFAC] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Apply {liveSignal.safeCashout.toFixed(2)}x Auto
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenAnalyzer}
+                    className="px-2.5 py-1 rounded-full bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/40 text-[#38BDF8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Full Analyzer →
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* MAIN FLIGHT STAGE (Authentic Betika 2D Flight Canvas) */}
             <div className="relative h-[340px] sm:h-[420px] rounded-2xl overflow-hidden border border-[#2C2D30] bg-[#0E0F12]">
-              {stageMode === 'betika2d' ? (
-                <BetikaFlightCanvas
-                  phase={aviator.phase}
-                  multiplier={aviator.multiplier}
-                  countdownMs={aviator.countdownMs}
-                />
-              ) : (
-                <Aviator3DScene
-                  mode="flight"
-                  phase={aviator.phase}
-                  multiplier={aviator.multiplier}
-                />
-              )}
+              <BetikaFlightCanvas
+                phase={aviator.phase}
+                multiplier={aviator.multiplier}
+                countdownMs={aviator.countdownMs}
+              />
 
               {/* Green Spribe Win Toast Notification on Cashout */}
               {winBanner && (

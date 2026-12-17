@@ -1,22 +1,20 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import { auth, authFetch, getSessionToken, logOut } from './lib/firebase.ts';
 import Navbar from './components/Navbar.tsx';
 import LandingPage from './components/LandingPage.tsx';
 import DashboardView from './components/DashboardView.tsx';
 import AviatorGameView from './components/AviatorGameView.tsx';
-import CrashGamesHub from './components/CrashGamesHub.tsx';
-import CasinoGamesHub from './components/CasinoGamesHub.tsx';
 import AIIntelligenceView from './components/AIIntelligenceView.tsx';
 import AccountAndCommunityViews from './components/AccountAndCommunityViews.tsx';
 import AdminControlCenter from './components/AdminControlCenter.tsx';
 import MpesaDepositModal from './components/MpesaDepositModal.tsx';
+import AuthModal from './components/AuthModal.tsx';
 import type {
   AnalyticsSummary,
   AviatorSnapshot,
   ComplianceConfig,
   GameBetRecord,
-  GameCatalogItem,
   LedgerEntry,
   NavView,
   NotificationItem,
@@ -39,11 +37,10 @@ const INITIAL_AVIATOR: AviatorSnapshot = {
 
 export default function App() {
   const [activeView, setActiveView] = useState<NavView>('home');
-  const [selectedGameSlug, setSelectedGameSlug] = useState<string | undefined>(undefined);
   const [depositOpen, setDepositOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [games, setGames] = useState<GameCatalogItem[]>([]);
   const [compliance, setCompliance] = useState<ComplianceConfig | null>(null);
   const [promotions, setPromotions] = useState<PromoCampaign[]>([]);
   const [faqs, setFaqs] = useState<{ q: string; a: string }[]>([]);
@@ -67,7 +64,7 @@ export default function App() {
     }[]
   >([]);
 
-  // Local guest demo session balance (strictly demo only; signed-in accounts sync to Cloud SQL)
+  // Local guest demo session balance
   const [guestId] = useState(() => {
     const saved = localStorage.getItem('avx_guest_id');
     if (saved) return saved;
@@ -109,7 +106,6 @@ export default function App() {
       const res = await authFetch('/api/bootstrap');
       if (!res.ok) return;
       const data = await res.json();
-      if (data.games) setGames(data.games);
       if (data.compliance) setCompliance(data.compliance);
       if (data.promotions) setPromotions(data.promotions);
       if (data.content?.faqs?.items) setFaqs(data.content.faqs.items);
@@ -121,7 +117,7 @@ export default function App() {
   }, []);
 
   const refreshUserAccount = useCallback(async () => {
-    if (!auth.currentUser) {
+    if (!auth.currentUser && !getSessionToken()) {
       setUser(null);
       setBets([]);
       setPayments([]);
@@ -151,7 +147,7 @@ export default function App() {
     void fetchAnalytics();
 
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser) {
+      if (fbUser || getSessionToken()) {
         void refreshUserAccount();
       } else {
         setUser(null);
@@ -160,7 +156,7 @@ export default function App() {
     return () => unsub();
   }, [fetchBootstrap, fetchAnalytics, refreshUserAccount]);
 
-  // Real-time WebSocket client for server-authoritative Aviator rounds, live chat & payment reconciliation
+  // Real-time WebSocket client for Aviator rounds, live chat & payment updates
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,24 +244,23 @@ export default function App() {
     return () => clearInterval(timer);
   }, [aviator.phase, aviator.roundNumber]);
 
-  const handleSignIn = async () => {
-    try {
-      await signInWithGoogle();
-      await refreshUserAccount();
-    } catch (err) {
-      console.error('Google sign-in cancelled or failed:', err);
-    }
+  const handleOpenSignIn = () => {
+    setAuthModalOpen(true);
   };
 
   const handleSignOut = async () => {
     await logOut();
     setUser(null);
+    setBets([]);
+    setPayments([]);
+    setLedger([]);
+    setNotifications([]);
+    setReferralsList([]);
     if (activeView === 'admin') setActiveView('home');
   };
 
-  const handleNavigate = (view: NavView, slug?: string) => {
+  const handleNavigate = (view: NavView) => {
     setActiveView(view);
-    if (slug) setSelectedGameSlug(slug);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -285,15 +280,14 @@ export default function App() {
     <div className="min-h-screen bg-[#080A10] text-white">
       <Navbar
         activeView={activeView}
-        onNavigate={(v) => handleNavigate(v)}
+        onNavigate={handleNavigate}
         user={user}
-        onSignIn={handleSignIn}
+        onSignIn={handleOpenSignIn}
         onOpenDeposit={() => setDepositOpen(true)}
       />
 
       {activeView === 'home' && (
         <LandingPage
-          games={games}
           analytics={analytics}
           compliance={compliance}
           faqs={faqs}
@@ -304,7 +298,7 @@ export default function App() {
           guestDemoBalance={guestDemoBalance}
           onNavigate={handleNavigate}
           onOpenDeposit={() => setDepositOpen(true)}
-          onSignIn={handleSignIn}
+          onSignIn={handleOpenSignIn}
         />
       )}
 
@@ -316,9 +310,9 @@ export default function App() {
           notifications={notifications}
           analytics={analytics}
           guestDemoBalance={guestDemoBalance}
-          onNavigate={(v) => handleNavigate(v)}
+          onNavigate={handleNavigate}
           onOpenDeposit={() => setDepositOpen(true)}
-          onSignIn={handleSignIn}
+          onSignIn={handleOpenSignIn}
         />
       )}
 
@@ -330,35 +324,19 @@ export default function App() {
           onGuestBalanceChange={handleGuestBalanceChange}
           onRefreshUser={refreshUserAccount}
           onOpenDeposit={() => setDepositOpen(true)}
+          onOpenAnalyzer={() => handleNavigate('ai')}
           onSendChat={handleSendChat}
           guestId={guestId}
         />
       )}
 
-      {activeView === 'crash' && (
-        <CrashGamesHub
-          games={games}
-          initialSlug={selectedGameSlug}
-          user={user}
-          guestDemoBalance={guestDemoBalance}
-          onGuestBalanceChange={handleGuestBalanceChange}
-          onRefreshUser={refreshUserAccount}
-        />
-      )}
-
-      {activeView === 'casino' && (
-        <CasinoGamesHub
-          games={games}
-          initialSlug={selectedGameSlug}
-          user={user}
-          guestDemoBalance={guestDemoBalance}
-          onGuestBalanceChange={handleGuestBalanceChange}
-          onRefreshUser={refreshUserAccount}
-        />
-      )}
-
       {activeView === 'ai' && (
-        <AIIntelligenceView analytics={analytics} onRefreshAnalytics={fetchAnalytics} />
+        <AIIntelligenceView
+          aviator={aviator}
+          analytics={analytics}
+          onRefreshAnalytics={fetchAnalytics}
+          onNavigateToAviator={() => handleNavigate('aviator')}
+        />
       )}
 
       {(activeView === 'history' ||
@@ -376,7 +354,7 @@ export default function App() {
           referralsList={referralsList}
           promotions={promotions}
           compliance={compliance}
-          onSignIn={handleSignIn}
+          onSignIn={handleOpenSignIn}
           onSignOut={handleSignOut}
           onOpenDeposit={() => setDepositOpen(true)}
           onRefreshUser={refreshUserAccount}
@@ -389,8 +367,14 @@ export default function App() {
         open={depositOpen}
         onClose={() => setDepositOpen(false)}
         user={user}
-        onSignIn={handleSignIn}
+        onSignIn={handleOpenSignIn}
         onBalanceUpdated={refreshUserAccount}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={refreshUserAccount}
       />
     </div>
   );

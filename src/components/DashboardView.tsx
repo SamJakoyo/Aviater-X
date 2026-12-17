@@ -2,8 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Plane,
-  Rocket,
-  Dices,
   BrainCircuit,
   Gift,
   Users,
@@ -17,6 +15,7 @@ import {
   Trophy,
   Clock,
   ArrowRight,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AnalyticsSummary,
@@ -49,8 +48,7 @@ const ADMIN_ROLES = new Set([
 ]);
 
 const IMG_AVIATOR = '/src/assets/images/aviator_flagship_banner_1797418520457.jpg';
-const IMG_CRASH = '/src/assets/images/crash_games_hangar_1797418511567.jpg';
-const IMG_CASINO = '/src/assets/images/casino_lounge_vip_1797418513404.jpg';
+const IMG_ANALYZER = '/src/assets/images/ai_flight_radar_1797418513940.jpg';
 
 export default function DashboardView({
   user,
@@ -92,12 +90,17 @@ export default function DashboardView({
   const endX = 36 + curveProgress * 370;
   const endY = 175 - Math.pow(curveProgress, 0.85) * 128;
 
+  // Quick live statistical odd estimate for dashboard preview
+  const recentVals = aviator.recentCrashes.slice(0, 5).map((r) => r.crashMultiplier);
+  const quickAvg = recentVals.length
+    ? recentVals.reduce((a, b) => a + b, 0) / recentVals.length
+    : analytics?.median || 1.92;
+  const quickEstimatedOdd = Math.max(1.35, Math.min(4.8, Number((quickAvg * 0.45 + (analytics?.median || 1.9) * 0.55).toFixed(2))));
+
   const sidebarItems: { id: NavView; label: string; Icon: typeof LayoutDashboard }[] = [
     { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
     { id: 'aviator', label: 'Aviator', Icon: Plane },
-    { id: 'crash', label: 'Crash Games', Icon: Rocket },
-    { id: 'casino', label: 'Casino', Icon: Dices },
-    { id: 'ai', label: 'AI Intelligence', Icon: BrainCircuit },
+    { id: 'ai', label: 'Aviator Analyzer', Icon: BrainCircuit },
     { id: 'promotions', label: 'Promotions', Icon: Gift },
     { id: 'referrals', label: 'Referrals', Icon: Users },
     { id: 'history', label: 'Game History', Icon: History },
@@ -109,7 +112,7 @@ export default function DashboardView({
     <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] text-white pb-20 md:pb-10">
       <div className="max-w-[1440px] mx-auto px-3 sm:px-6 py-6">
         <div className="rounded-2xl bg-[#0D101B] border border-white/10 shadow-[0_0_50px_rgba(241,46,59,0.12)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-          {/* LEFT VERTICAL SIDEBAR — Matches Attached Dashboard Mockup */}
+          {/* LEFT VERTICAL SIDEBAR */}
           <aside className="lg:col-span-3 xl:col-span-2 bg-[#090C14] border-b lg:border-b-0 lg:border-r border-white/10 p-4 flex flex-col justify-between gap-6">
             <div className="space-y-5">
               <div className="flex items-center gap-2 px-2 font-display font-bold italic text-lg">
@@ -119,7 +122,7 @@ export default function DashboardView({
                 </span>
               </div>
 
-              <nav className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-1 gap-1">
+              <nav className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1">
                 {sidebarItems.map(({ id, label, Icon }) => {
                   const isActive = id === 'dashboard';
                   return (
@@ -152,26 +155,21 @@ export default function DashboardView({
             </div>
 
             <div className="hidden lg:block p-3.5 rounded-xl bg-[#111522] border border-white/10 space-y-2 text-xs">
-              <div className="text-[#9299A6]">Segregated Wallet</div>
-              <div className="font-mono font-bold text-white tabular-nums">
-                Demo: KSh {(user ? user.demoBalance : guestDemoBalance).toLocaleString()}
+              <div className="text-[#9299A6]">Wallet Balance</div>
+              <div className="font-mono font-bold text-[#28A909] text-sm tabular-nums">
+                KSh {(user ? user.sandboxCashBalance : guestDemoBalance).toLocaleString()}
               </div>
-              {user && (
-                <div className="font-mono font-semibold text-[#16A34A] tabular-nums">
-                  M-PESA: KSh {user.sandboxCashBalance.toLocaleString()}
-                </div>
-              )}
               <button
                 type="button"
                 onClick={onOpenDeposit}
-                className="w-full mt-1 py-1.5 rounded-md bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold cursor-pointer"
+                className="w-full mt-1 py-1.5 rounded-md bg-[#28A909] hover:bg-[#31C20D] text-white font-semibold cursor-pointer"
               >
                 + Deposit KES
               </button>
             </div>
           </aside>
 
-          {/* MAIN DASHBOARD CANVAS — Exact Layout from Attached Picture */}
+          {/* MAIN DASHBOARD CANVAS */}
           <main className="lg:col-span-9 xl:col-span-10 p-5 sm:p-7 space-y-6 bg-gradient-to-br from-[#0F1322] via-[#0B0E18] to-[#080A10]">
             {/* Top Welcome + User Profile Bar */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/10">
@@ -180,7 +178,7 @@ export default function DashboardView({
                   Welcome Back, {user ? user.displayName : 'Champion'}!
                 </h1>
                 <p className="text-xs sm:text-sm text-[#9299A6] mt-0.5">
-                  Let&apos;s make your next round legendary · Free-to-Play & Daraja Sandbox
+                  Let&apos;s make your next Aviator round legendary.
                 </p>
               </div>
 
@@ -214,9 +212,9 @@ export default function DashboardView({
                   <button
                     type="button"
                     onClick={onSignIn}
-                    className="px-4 py-2 rounded-lg bg-[#141929] hover:bg-[#1C2338] border border-white/15 text-xs font-semibold text-white cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-[#F12E3B] hover:bg-[#D9202D] text-xs font-semibold text-white cursor-pointer"
                   >
-                    Sign In to Sync Profile
+                    Sign In
                   </button>
                 )}
 
@@ -236,14 +234,14 @@ export default function DashboardView({
               </div>
             </div>
 
-            {/* 4 KPI STAT CARDS — Exact Match to Attached Dashboard Picture */}
+            {/* 4 KPI STAT CARDS */}
             <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
               <div className="p-4 rounded-xl bg-[#131827] border border-white/10 flex items-center gap-4">
                 <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-400 shrink-0">
                   <Gamepad2 className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="text-xs text-[#9299A6]">Total Games</div>
+                  <div className="text-xs text-[#9299A6]">Total Rounds</div>
                   <div className="font-mono font-bold text-2xl text-white tabular-nums">
                     {totalGames}
                   </div>
@@ -287,7 +285,7 @@ export default function DashboardView({
               </div>
             </div>
 
-            {/* LOWER 3-PANEL BENTO ROW — Exact Composition from Attached Dashboard Picture */}
+            {/* LOWER 3-PANEL BENTO ROW */}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
               {/* Panel 1: Live Aviator Round Graph Card */}
               <div className="xl:col-span-5 rounded-2xl bg-[#131827] border border-white/10 p-5 flex flex-col justify-between relative overflow-hidden">
@@ -308,7 +306,6 @@ export default function DashboardView({
                   </button>
                 </div>
 
-                {/* Live Red Exponential Curve SVG synced to live WebSocket engine */}
                 <div className="relative my-3 h-48 w-full rounded-xl bg-[#0B0E17] border border-white/5 overflow-hidden">
                   <svg viewBox="0 0 440 195" className="w-full h-full">
                     <defs>
@@ -317,16 +314,13 @@ export default function DashboardView({
                         <stop offset="100%" stopColor="#F12E3B" stopOpacity="0.02" />
                       </linearGradient>
                     </defs>
-                    {/* Subtle Grid */}
                     {[40, 80, 120, 160].map((y) => (
                       <line key={y} x1="28" y1={y} x2="424" y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
                     ))}
-                    {/* Filled area under red flight path */}
                     <path
                       d={`M 36 175 Q ${36 + (endX - 36) * 0.62} 175 ${endX} ${endY} L ${endX} 175 Z`}
                       fill="url(#dashRedFill)"
                     />
-                    {/* Glowing Red Curve */}
                     <path
                       d={`M 36 175 Q ${36 + (endX - 36) * 0.62} 175 ${endX} ${endY}`}
                       fill="none"
@@ -334,12 +328,10 @@ export default function DashboardView({
                       strokeWidth="3.5"
                       strokeLinecap="round"
                     />
-                    {/* Plane marker at tip */}
                     <circle cx={endX} cy={endY} r="7" fill="#F12E3B" opacity="0.35" />
                     <circle cx={endX} cy={endY} r="4" fill="#FFFFFF" />
                   </svg>
 
-                  {/* Center Large Red Multiplier */}
                   <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
                     <div className="font-display font-bold italic text-5xl text-[#F12E3B] tabular-nums drop-shadow-[0_2px_18px_rgba(241,46,59,0.55)]">
                       {displayMult.toFixed(2)}x
@@ -354,7 +346,7 @@ export default function DashboardView({
                     className="px-6 py-2 rounded-full bg-gradient-to-r from-[#F12E3B] to-[#C81928] hover:from-[#FF3C49] hover:to-[#DC1E2E] text-white text-xs font-semibold cursor-pointer shadow-[0_0_20px_rgba(241,46,59,0.4)]"
                   >
                     {aviator.phase === 'FLYING'
-                      ? 'Flying Live — Join Flight Deck'
+                      ? 'Flying Live — Join Aviator'
                       : aviator.phase === 'BETTING'
                         ? 'Takeoff Soon — Place Bet'
                         : 'Round Completed — Play Next Round'}
@@ -362,83 +354,86 @@ export default function DashboardView({
                 </div>
               </div>
 
-              {/* Panel 2: Game Categories Card */}
+              {/* Panel 2: Aviator & Odd Analyzer Quick Launch */}
               <div className="xl:col-span-4 rounded-2xl bg-[#131827] border border-white/10 p-5 flex flex-col justify-between gap-4">
                 <div className="flex items-center justify-between">
-                  <h2 className="font-display font-bold text-base text-white">Game Categories</h2>
+                  <h2 className="font-display font-bold text-base text-white">
+                    Aviator &amp; Odd Analyzer
+                  </h2>
                   <button
                     type="button"
-                    onClick={() => onNavigate('crash')}
-                    className="text-xs text-[#9299A6] hover:text-white flex items-center gap-1 cursor-pointer"
+                    onClick={() => onNavigate('ai')}
+                    className="text-xs text-[#38BDF8] hover:text-white flex items-center gap-1 cursor-pointer"
                   >
-                    <span>View All</span>
+                    <span>Predict Odd</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
                     onClick={() => onNavigate('aviator')}
-                    className="group relative h-28 rounded-xl overflow-hidden border border-white/10 bg-[#0B0E17] text-center flex flex-col justify-end p-2 cursor-pointer"
+                    className="group relative h-32 rounded-xl overflow-hidden border border-[#F12E3B]/40 bg-[#0B0E17] text-left flex flex-col justify-end p-3 cursor-pointer"
                   >
                     <img
                       src={IMG_AVIATOR}
-                      alt="Aviator"
+                      alt="Aviator Live Arena"
                       referrerPolicy="no-referrer"
-                      className="absolute inset-0 w-full h-full object-cover opacity-75 group-hover:scale-105 transition-transform"
+                      className="absolute inset-0 w-full h-full object-cover opacity-80 group-hover:scale-105 transition-transform"
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
-                    <span className="relative z-10 text-xs font-semibold text-white">Aviator</span>
+                    <span className="relative z-10 font-display font-bold text-sm text-white">
+                      Aviator
+                    </span>
+                    <span className="relative z-10 text-[11px] text-[#C5CAD3]">Live Flight Deck</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => onNavigate('crash')}
-                    className="group relative h-28 rounded-xl overflow-hidden border border-white/10 bg-[#0B0E17] text-center flex flex-col justify-end p-2 cursor-pointer"
+                    onClick={() => onNavigate('ai')}
+                    className="group relative h-32 rounded-xl overflow-hidden border border-[#38BDF8]/40 bg-[#0B0E17] text-left flex flex-col justify-end p-3 cursor-pointer"
                   >
                     <img
-                      src={IMG_CRASH}
-                      alt="Crash Games"
+                      src={IMG_ANALYZER}
+                      alt="Aviator Odd Analyzer"
                       referrerPolicy="no-referrer"
-                      className="absolute inset-0 w-full h-full object-cover opacity-75 group-hover:scale-105 transition-transform"
+                      className="absolute inset-0 w-full h-full object-cover opacity-80 group-hover:scale-105 transition-transform"
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
-                    <span className="relative z-10 text-xs font-semibold text-white">Crash Games</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('casino')}
-                    className="group relative h-28 rounded-xl overflow-hidden border border-white/10 bg-[#0B0E17] text-center flex flex-col justify-end p-2 cursor-pointer"
-                  >
-                    <img
-                      src={IMG_CASINO}
-                      alt="Casino"
-                      referrerPolicy="no-referrer"
-                      className="absolute inset-0 w-full h-full object-cover opacity-75 group-hover:scale-105 transition-transform"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
-                    <span className="relative z-10 text-xs font-semibold text-white">Casino</span>
+                    <span className="relative z-10 font-display font-bold text-sm text-white">
+                      Odd Analyzer
+                    </span>
+                    <span className="relative z-10 text-[11px] text-[#C5CAD3]">Predict Next Odd</span>
                   </button>
                 </div>
 
+                {/* Live Next-Odd Signal Preview Card */}
                 <button
                   type="button"
-                  onClick={() => onNavigate('casino')}
-                  className="w-full py-5 rounded-xl bg-gradient-to-r from-[#171C30] via-[#1C223B] to-[#171C30] hover:from-[#1E2540] hover:to-[#1E2540] border border-white/10 flex items-center justify-center gap-3 transition-colors cursor-pointer"
+                  onClick={() => onNavigate('ai')}
+                  className="w-full p-4 rounded-xl bg-gradient-to-r from-[#111930] via-[#15203E] to-[#111930] hover:brightness-110 border border-[#38BDF8]/30 flex items-center justify-between gap-3 transition-all cursor-pointer"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-purple-300">
-                    <Dices className="w-5 h-5" />
+                  <div className="flex items-center gap-3 text-left">
+                    <div className="w-10 h-10 rounded-xl bg-[#38BDF8]/15 border border-[#38BDF8]/35 flex items-center justify-center text-[#38BDF8] shrink-0">
+                      <Sparkles className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="font-display font-bold text-sm text-white">
+                        Next-Odd Signal
+                      </div>
+                      <div className="text-[11px] text-[#9299A6]">
+                        Round #{aviator.roundNumber + 1} statistical estimate
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-left">
-                    <div className="font-display font-bold text-sm text-white">More Games</div>
-                    <div className="text-[11px] text-[#9299A6]">6 Crash Engines · 6 Casino Tables</div>
+                  <div className="font-mono font-black text-xl text-[#38BDF8] tabular-nums shrink-0">
+                    {quickEstimatedOdd.toFixed(2)}x
                   </div>
                 </button>
               </div>
 
-              {/* Panel 3: Your Bonuses Card — Exact Right Card from Attached Picture */}
+              {/* Panel 3: Your Bonuses & M-PESA Deposit Card */}
               <div className="xl:col-span-3 rounded-2xl bg-gradient-to-b from-[#1B1322] via-[#141724] to-[#11131E] border border-[#F12E3B]/30 p-5 flex flex-col items-center justify-between text-center gap-4">
                 <div className="w-full text-left font-display font-bold text-base text-white">
                   Your Bonuses
@@ -452,11 +447,8 @@ export default function DashboardView({
                   <div className="font-display font-bold text-base text-white">
                     50% Welcome Bonus
                   </div>
-                  <div className="text-[11px] text-amber-400">
-                    Proposed · Pending Regulatory Approval
-                  </div>
                   <div className="text-[11px] text-[#9299A6]">
-                    Daraja Sandbox Deposits Active
+                    Instant M-PESA Deposit
                   </div>
                 </div>
 
@@ -473,7 +465,7 @@ export default function DashboardView({
                     onClick={() => onNavigate('promotions')}
                     className="w-full py-1.5 text-[11px] text-[#C5CAD3] hover:text-white cursor-pointer"
                   >
-                    View Promotion Rules
+                    View Promotions
                   </button>
                 </div>
               </div>
