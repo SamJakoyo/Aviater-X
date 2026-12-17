@@ -106,6 +106,8 @@ export interface ComplianceConfig {
   welcomePromoEnabled: boolean;
   referralPromoEnabled: boolean;
   aiAssistantEnabled: boolean;
+  hedgingFactor?: number;
+  maxPayoutCapKes?: number;
   allowedJurisdictions: string[];
   minAge: number;
   regulatoryNotice: string;

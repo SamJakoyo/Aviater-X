@@ -3,7 +3,7 @@ import { desc, eq } from 'drizzle-orm';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server as HttpServer } from 'http';
 import { db } from '../db/index.ts';
-import { gameBets, gameRounds, users } from '../db/schema.ts';
+import { complianceSettings, gameBets, gameRounds, users } from '../db/schema.ts';
 import { recordDoubleEntry } from '../db/repository.ts';
 
 export type RoundPhase = 'BETTING' | 'FLYING' | 'CRASHED';
@@ -61,6 +61,8 @@ export class AviatorEngine {
   private tickInterval: ReturnType<typeof setInterval> | null = null;
   private initialized = false;
   private connectedClients = 0;
+  private hedgingFactor = 3.0; // Admin-controlled house hedging edge (%) between 1.0 and 25.0
+  private maxPayoutCapKes = 500000; // Admin-controlled max live round payout exposure cap (KSh)
 
   public attach(server: HttpServer) {
     this.wss = new WebSocketServer({ server, path: '/ws/aviator' });
@@ -107,12 +109,15 @@ export class AviatorEngine {
   public async loadHistoryFromDb() {
     if (this.initialized) return;
     try {
-      const rows = await db
-        .select()
-        .from(gameRounds)
-        .where(eq(gameRounds.gameSlug, 'aviator-x'))
-        .orderBy(desc(gameRounds.roundNumber))
-        .limit(30);
+      const [rows, compRows] = await Promise.all([
+        db
+          .select()
+          .from(gameRounds)
+          .where(eq(gameRounds.gameSlug, 'aviator-x'))
+          .orderBy(desc(gameRounds.roundNumber))
+          .limit(30),
+        db.select().from(complianceSettings).where(eq(complianceSettings.key, 'global')),
+      ]);
       if (rows.length > 0) {
         this.roundNumber = rows[0].roundNumber + 1;
         this.recentCrashes = rows.map((r) => ({
@@ -122,19 +127,63 @@ export class AviatorEngine {
           crashedAt: (r.crashedAt ?? r.startedAt).toISOString(),
         }));
       }
+      if (compRows[0]) {
+        this.setHedgingConfig({
+          hedgingFactor: compRows[0].hedgingFactor,
+          maxPayoutCapKes: compRows[0].maxPayoutCapKes,
+        });
+      }
       this.initialized = true;
     } catch (err) {
       console.error('AviatorEngine history load skipped (will retry lazily):', err);
     }
   }
 
+  public setHedgingConfig(config: { hedgingFactor?: number; maxPayoutCapKes?: number }) {
+    if (typeof config.hedgingFactor === 'number' && Number.isFinite(config.hedgingFactor)) {
+      this.hedgingFactor = Number(Math.max(1.0, Math.min(25.0, config.hedgingFactor)).toFixed(2));
+    }
+    if (typeof config.maxPayoutCapKes === 'number' && Number.isFinite(config.maxPayoutCapKes)) {
+      this.maxPayoutCapKes = Math.round(
+        Math.max(10000, Math.min(10000000, config.maxPayoutCapKes)),
+      );
+    }
+  }
+
+  public getHedgingConfig() {
+    return {
+      hedgingFactor: this.hedgingFactor,
+      effectiveRtpPercent: Number((100 - this.hedgingFactor).toFixed(2)),
+      maxPayoutCapKes: this.maxPayoutCapKes,
+    };
+  }
+
+  private getCurrentLiveExposure(): number {
+    let total = 0;
+    for (const bet of this.activeBets.values()) {
+      if (bet.status === 'ACTIVE') {
+        total += bet.stake * this.multiplier;
+      } else if (bet.status === 'CASHED_OUT') {
+        total += bet.payout;
+      }
+    }
+    return Number(total.toFixed(2));
+  }
+
   private generateCrashPoint(seed: string): number {
     const hash = crypto.createHash('sha256').update(seed).digest('hex');
     const h = parseInt(hash.slice(0, 13), 16);
     const e = Math.pow(2, 52);
-    if (h % 33 === 0) return 1.0;
-    const raw = Math.floor((100 * e - h) / (e - h)) / 100;
-    return Math.max(1.02, Math.min(100.0, Number(raw.toFixed(2))));
+    const u = h / e; // Uniform [0, 1)
+    const edge = Math.max(0.01, Math.min(0.25, this.hedgingFactor / 100));
+
+    // Instant crash probability scales directly with admin-configured hedging factor
+    if (u < edge) return 1.0;
+
+    // Rescaled uniform uNorm in [0, 1) for standard Pareto tail adjusted by (1 - edge)
+    const uNorm = (u - edge) / (1 - edge);
+    const raw = Math.floor(((1 - edge) * 100) / Math.max(1e-9, 1 - uNorm)) / 100;
+    return Math.max(1.01, Math.min(100.0, Number(raw.toFixed(2))));
   }
 
   private startLoop() {
@@ -210,7 +259,13 @@ export class AviatorEngine {
         }
       }
 
-      if (this.multiplier >= this.crashPoint) {
+      // Exposure hedge circuit breaker: cap round if active live liability exceeds admin maxPayoutCapKes
+      const liveExposure = this.getCurrentLiveExposure();
+      const exposureCapHit =
+        this.activeBets.size > 0 && liveExposure >= this.maxPayoutCapKes && this.multiplier >= 1.05;
+
+      if (this.multiplier >= this.crashPoint || exposureCapHit) {
+        this.crashPoint = exposureCapHit ? this.multiplier : this.crashPoint;
         this.multiplier = this.crashPoint;
         await this.triggerCrash();
       } else {
@@ -491,7 +546,10 @@ export class AviatorEngine {
       connectedClients: this.connectedClients,
       activeBetsCount: this.activeBets.size,
       provablyFairEngine: 'SHA-256 Server-Authoritative',
-      adminOverrideDisabled: true,
+      hedgingFactor: this.hedgingFactor,
+      effectiveRtpPercent: Number((100 - this.hedgingFactor).toFixed(2)),
+      maxPayoutCapKes: this.maxPayoutCapKes,
+      liveExposureKes: this.getCurrentLiveExposure(),
     };
   }
 

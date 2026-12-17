@@ -41,44 +41,12 @@ export interface NextOddAnalysisResult {
 }
 
 const AI_SYSTEM_INSTRUCTION = `You are the AVIATOR X Round Analyzer & Odd Intelligence Assistant.
-Your role is to analyze recent and historical Aviator crash multipliers (including Betika Kenya Aviator crash histories), compute empirical probability bands, streak volatility, and provide realistic next-odd range estimates and safe auto-cashout targets.
+Your role is to analyze recent and historical Aviator crash multipliers, compute empirical probability bands, streak volatility, and provide realistic next-odd range estimates and safe auto-cashout targets.
 
 IMPORTANT INTEGRITY RULES:
 1. Ground every estimate in the actual recent crash sequence and historical distribution provided.
 2. Briefly note that every Aviator round is generated from an independent cryptographic seed, so signals are probabilistic guidance rather than guaranteed outcomes.
 3. Keep answers clear, quantitative, objective, and concise.`;
-
-export function buildSnapshotFromOdds(odds: number[]): HistoricalStatsSnapshot {
-  const clean = odds.filter((v) => Number.isFinite(v) && v >= 1.0 && v <= 10000);
-  const vals = clean.length > 0 ? clean : [1.45, 2.1, 1.32, 3.8, 1.18];
-  const n = vals.length;
-  const sorted = [...vals].sort((a, b) => a - b);
-  const sum = vals.reduce((acc, v) => acc + v, 0);
-  const mean = sum / n;
-  const median =
-    n % 2 === 1 ? sorted[Math.floor(n / 2)] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
-  const variance = vals.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / n;
-  const stdDev = Math.sqrt(variance);
-
-  const cUnder2 = vals.filter((v) => v < 2).length;
-  const c2to5 = vals.filter((v) => v >= 2 && v < 5).length;
-  const c5to10 = vals.filter((v) => v >= 5 && v < 10).length;
-  const c10plus = vals.filter((v) => v >= 10).length;
-
-  return {
-    sampleSize: n,
-    mean: Number(mean.toFixed(2)),
-    median: Number(median.toFixed(2)),
-    maxMultiplier: Number(Math.max(...vals).toFixed(2)),
-    minMultiplier: Number(Math.min(...vals).toFixed(2)),
-    stdDev: Number(stdDev.toFixed(2)),
-    under2xPct: Number(((cUnder2 / n) * 100).toFixed(1)),
-    between2xAnd5xPct: Number(((c2to5 / n) * 100).toFixed(1)),
-    between5xAnd10xPct: Number(((c5to10 / n) * 100).toFixed(1)),
-    above10xPct: Number(((c10plus / n) * 100).toFixed(1)),
-    recentMultipliers: vals.slice(0, 30),
-  };
-}
 
 export function computeStatisticalOddSignal(
   stats: HistoricalStatsSnapshot,
@@ -224,54 +192,6 @@ Return a realistic, statistically grounded next-odd estimate, safe cashout targe
     source: 'AI',
     feedLabel,
   };
-}
-
-export async function extractOddsFromScreenshot(
-  base64Image: string,
-  mimeType: string,
-): Promise<number[]> {
-  if (!process.env['GEMINI_API_KEY']) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
-
-  const interaction = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
-    input: [
-      {
-        type: 'image',
-        mime_type: mimeType as 'image/png' | 'image/jpeg' | 'image/webp',
-        data: base64Image,
-      },
-      {
-        type: 'text',
-        text: 'Read the Aviator crash multiplier history bar from this Betika Aviator screenshot from LEFT (newest) to RIGHT (oldest). Extract only the numeric multiplier values (for example, 1.42x becomes 1.42). Return them as a JSON object with an "odds" array of numbers.',
-      },
-    ],
-    generation_config: { thinking_level: 'low' },
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'object',
-        properties: {
-          odds: {
-            type: 'array',
-            items: { type: 'number' },
-            description: 'Crash multipliers ordered newest (leftmost) to oldest (rightmost).',
-          },
-        },
-        required: ['odds'],
-      },
-    },
-    store: false,
-  });
-
-  const raw = interaction.output_text?.trim() || '{"odds":[]}';
-  const parsed = JSON.parse(raw) as { odds?: number[] };
-  return (parsed.odds || [])
-    .map((n) => Number(Number(n).toFixed(2)))
-    .filter((n) => Number.isFinite(n) && n >= 1.0 && n <= 10000)
-    .slice(0, 40);
 }
 
 export async function askAviatorAssistant(

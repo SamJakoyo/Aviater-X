@@ -14,6 +14,8 @@ import {
   Download,
   RefreshCw,
   Lock,
+  Sliders,
+  Loader2,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type {
@@ -60,7 +62,10 @@ interface AdminOverviewData {
     connectedClients: number;
     activeBetsCount: number;
     provablyFairEngine: string;
-    adminOverrideDisabled: boolean;
+    hedgingFactor: number;
+    effectiveRtpPercent: number;
+    maxPayoutCapKes: number;
+    liveExposureKes: number;
   };
   users: UserProfile[];
   games: GameCatalogItem[];
@@ -135,6 +140,11 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
   const [iosVersionDraft, setIosVersionDraft] = useState('1.4.0-demo');
   const [androidVersionDraft, setAndroidVersionDraft] = useState('1.4.0-demo');
 
+  // Admin-only Aviator Hedging Factor draft
+  const [hedgingFactorDraft, setHedgingFactorDraft] = useState<number>(3.0);
+  const [maxPayoutCapDraft, setMaxPayoutCapDraft] = useState<string>('500000');
+  const [savingHedging, setSavingHedging] = useState(false);
+
   const fetchOverview = async () => {
     setLoading(true);
     setError(null);
@@ -146,6 +156,12 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
         return;
       }
       setData(json);
+      if (typeof json.engineHealth?.hedgingFactor === 'number') {
+        setHedgingFactorDraft(json.engineHealth.hedgingFactor);
+      }
+      if (typeof json.engineHealth?.maxPayoutCapKes === 'number') {
+        setMaxPayoutCapDraft(String(json.engineHealth.maxPayoutCapKes));
+      }
       const banner = json.siteContent?.find((c: { key: string }) => c.key === 'homepage_banner');
       if (banner?.content?.announcement) setAnnouncementDraft(String(banner.content.announcement));
       const mob = json.siteContent?.find((c: { key: string }) => c.key === 'mobile_app_config');
@@ -220,6 +236,34 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
     if (res.ok) {
       flash('AI Assistant module setting updated.');
       await fetchOverview();
+    }
+  };
+
+  const saveHedgingConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingHedging(true);
+    try {
+      const res = await authFetch('/api/admin/aviator/hedging', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          hedgingFactor: Number(hedgingFactorDraft),
+          maxPayoutCapKes: Number(maxPayoutCapDraft),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        flash(json.error || 'Could not save hedging configuration.');
+        return;
+      }
+      flash(
+        `Aviator Hedging Factor updated to ${json.hedging.hedgingFactor.toFixed(1)}% (Effective RTP ${json.hedging.effectiveRtpPercent.toFixed(1)}%) & audit logged.`,
+      );
+      await fetchOverview();
+      await onGlobalRefresh();
+    } catch {
+      flash('Network error saving hedging factor.');
+    } finally {
+      setSavingHedging(false);
     }
   };
 
@@ -502,22 +546,152 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
                 <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
                   <div className="text-xs text-[#9299A6]">Current Round</div>
                   <div className="font-mono font-bold text-lg text-white tabular-nums mt-1">
-                    #{data.engineHealth.currentRound}
+                    #{data.engineHealth.currentRound} · {data.engineHealth.phase}
                   </div>
                 </div>
                 <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
-                  <div className="text-xs text-[#9299A6]">Live Phase</div>
-                  <div className="font-mono font-bold text-lg text-white mt-1">
-                    {data.engineHealth.phase}
+                  <div className="text-xs text-[#9299A6]">Active Hedging Factor</div>
+                  <div className="font-mono font-bold text-lg text-[#F12E3B] tabular-nums mt-1">
+                    {data.engineHealth.hedgingFactor.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-[#9299A6] mt-0.5">
+                    Effective RTP {data.engineHealth.effectiveRtpPercent.toFixed(1)}%
                   </div>
                 </div>
                 <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
-                  <div className="text-xs text-[#9299A6]">Admin Outcome Override</div>
-                  <div className="font-mono font-bold text-lg text-[#F12E3B] mt-1">
-                    DISABLED
+                  <div className="text-xs text-[#9299A6]">Live Round Exposure</div>
+                  <div className="font-mono font-bold text-lg text-white tabular-nums mt-1">
+                    KSh {data.engineHealth.liveExposureKes.toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-[#9299A6] mt-0.5">
+                    Cap KSh {data.engineHealth.maxPayoutCapKes.toLocaleString()}
                   </div>
                 </div>
               </div>
+
+              {/* ADMIN-ONLY AVIATOR HEDGING FACTOR CONTROL */}
+              <form
+                onSubmit={saveHedgingConfig}
+                className="p-5 sm:p-6 rounded-xl bg-[#141720] border border-[#F12E3B]/35 space-y-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-lg bg-[#F12E3B]/15 text-[#F12E3B]">
+                      <Sliders className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="font-display font-bold text-base text-white">
+                          Aviator Risk Hedging Factor
+                        </h2>
+                        <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-[#F12E3B]/20 text-[#F12E3B] font-bold">
+                          Admin Only
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#9299A6] mt-1">
+                        Controls the server-authoritative Aviator house hedging margin (1.0% – 25.0%) and maximum live payout exposure cap. Applies immediately from the next flight and is never exposed to players.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[11px] text-[#9299A6]">Target Effective RTP</div>
+                    <div className="font-mono font-bold text-xl text-[#16A34A] tabular-nums">
+                      {(100 - hedgingFactorDraft).toFixed(1)}%
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-end">
+                  <div className="md:col-span-7 space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <label className="font-semibold text-[#C5CAD3]">
+                        Hedging Factor (%)
+                      </label>
+                      <span className="font-mono font-bold text-white tabular-nums">
+                        {hedgingFactorDraft.toFixed(1)}% House Hedge
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={25}
+                      step={0.5}
+                      value={hedgingFactorDraft}
+                      onChange={(e) => setHedgingFactorDraft(Number(e.target.value))}
+                      className="w-full accent-[#F12E3B] cursor-pointer"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        { label: 'Low (2%)', val: 2.0 },
+                        { label: 'Standard (3%)', val: 3.0 },
+                        { label: 'Medium (7%)', val: 7.0 },
+                        { label: 'High (12%)', val: 12.0 },
+                        { label: 'Max Hedge (20%)', val: 20.0 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.val}
+                          type="button"
+                          onClick={() => setHedgingFactorDraft(preset.val)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            Math.abs(hedgingFactorDraft - preset.val) < 0.01
+                              ? 'bg-[#F12E3B] border-[#F12E3B] text-white'
+                              : 'bg-[#080A10] border-white/10 text-[#C5CAD3] hover:text-white'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-[#C5CAD3] mb-1.5">
+                      Exact %
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={25}
+                      step={0.5}
+                      value={hedgingFactorDraft}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setHedgingFactorDraft(Math.max(1, Math.min(25, v)));
+                      }}
+                      className="w-full px-3 py-2 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white focus:outline-none focus:border-[#F12E3B]"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="block text-xs font-semibold text-[#C5CAD3] mb-1.5">
+                      Max Round Exposure Cap (KSh)
+                    </label>
+                    <input
+                      type="number"
+                      min={10000}
+                      max={10000000}
+                      step={10000}
+                      value={maxPayoutCapDraft}
+                      onChange={(e) => setMaxPayoutCapDraft(e.target.value)}
+                      className="w-full px-3 py-2 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white focus:outline-none focus:border-[#F12E3B]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+                  <div className="text-[11px] text-[#9299A6]">
+                    Restricted to <strong className="text-white">SUPER_ADMIN</strong> &amp; <strong className="text-white">GAME_ADMIN</strong> roles · Every change is written to the immutable audit trail.
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingHedging}
+                    className="px-5 py-2.5 bg-[#F12E3B] hover:bg-[#D9202D] disabled:opacity-60 text-white text-xs font-bold rounded-lg flex items-center gap-2 cursor-pointer"
+                  >
+                    {savingHedging && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Save Hedging Factor</span>
+                  </button>
+                </div>
+              </form>
 
               <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
                 <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">

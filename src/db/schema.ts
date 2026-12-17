@@ -225,6 +225,8 @@ export const complianceSettings = pgTable('compliance_settings', {
   welcomePromoEnabled: boolean('welcome_promo_enabled').notNull().default(false),
   referralPromoEnabled: boolean('referral_promo_enabled').notNull().default(false),
   aiAssistantEnabled: boolean('ai_assistant_enabled').notNull().default(true),
+  hedgingFactor: doublePrecision('hedging_factor').notNull().default(3.0),
+  maxPayoutCapKes: doublePrecision('max_payout_cap_kes').notNull().default(500000),
   allowedJurisdictions: jsonb('allowed_jurisdictions').$type<string[]>().default(['KE']),
   minAge: integer('min_age').notNull().default(18),
   regulatoryNotice: text('regulatory_notice')
