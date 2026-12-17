@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { X, Smartphone, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch, parseJsonSafe } from '../lib/firebase.ts';
 import type { UserProfile } from '../types.ts';
 
 interface MpesaDepositModalProps {
@@ -81,9 +81,21 @@ export default function MpesaDepositModal({
           idempotencyKey,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Unable to initiate STK Push.');
+      const { parsed: data } = await parseJsonSafe<{
+        transaction?: {
+          checkoutRequestId: string;
+          merchantRequestId: string;
+          amountKes: number;
+          phone: string;
+        };
+        mode?: 'LIVE' | 'SANDBOX';
+        customerMessage?: string;
+        sandboxConfirmSignature?: string | null;
+        sandboxCancelSignature?: string | null;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.transaction) {
+        setError(data?.error || 'Unable to initiate STK Push right now. Please try again.');
         return;
       }
 
@@ -92,10 +104,10 @@ export default function MpesaDepositModal({
         merchantRequestId: data.transaction.merchantRequestId,
         amountKes: data.transaction.amountKes,
         phone: data.transaction.phone,
-        mode: data.mode,
-        customerMessage: data.customerMessage,
-        sandboxConfirmSignature: data.sandboxConfirmSignature,
-        sandboxCancelSignature: data.sandboxCancelSignature,
+        mode: data.mode || 'SANDBOX',
+        customerMessage: data.customerMessage || '',
+        sandboxConfirmSignature: data.sandboxConfirmSignature ?? undefined,
+        sandboxCancelSignature: data.sandboxCancelSignature ?? undefined,
       });
       setStep('handset');
     } catch {
@@ -128,9 +140,12 @@ export default function MpesaDepositModal({
             : pendingStk.sandboxCancelSignature,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Deposit confirmation failed.');
+      const { parsed: data } = await parseJsonSafe<{
+        transaction?: { mpesaReceipt?: string };
+        error?: string;
+      }>(res);
+      if (!res.ok || !data) {
+        setError(data?.error || 'Deposit confirmation failed. Please try again.');
         return;
       }
 

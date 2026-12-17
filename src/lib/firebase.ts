@@ -23,6 +23,83 @@ export function clearSessionToken() {
   memorySessionToken = null;
 }
 
+export async function parseJsonSafe<T = Record<string, unknown>>(
+  res: Response,
+): Promise<{ parsed: T | null; rawText: string }> {
+  const rawText = await res.text();
+  if (!rawText) return { parsed: null, rawText: '' };
+  try {
+    return { parsed: JSON.parse(rawText) as T, rawText };
+  } catch {
+    return { parsed: null, rawText };
+  }
+}
+
+async function postAuthJson(
+  endpoint: string,
+  payload: Record<string, unknown>,
+  fallbackError: string,
+): Promise<{ token: string; user: UserProfile }> {
+  let lastStatus = 0;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+      throw new Error('Could not reach the server. Please check your connection and try again.');
+    }
+
+    lastStatus = res.status;
+    const { parsed } = await parseJsonSafe<{
+      token?: string;
+      user?: UserProfile;
+      error?: string;
+    }>(res);
+
+    if (parsed) {
+      if (!res.ok) {
+        throw new Error(parsed.error || fallbackError);
+      }
+      if (!parsed.token || !parsed.user) {
+        throw new Error(fallbackError);
+      }
+      setSessionToken(parsed.token);
+      return { token: parsed.token, user: parsed.user };
+    }
+
+    // Non-JSON response (e.g., gateway wake-up, 404/502/503 proxy page) -> retry once
+    if (attempt === 0 && [404, 500, 502, 503, 504].includes(res.status)) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
+
+    break;
+  }
+
+  if (lastStatus === 404) {
+    throw new Error(
+      'Authentication server endpoint is unavailable on this URL. Please refresh the page or open the live app server.',
+    );
+  }
+  throw new Error(
+    'The server is waking up and could not complete your request yet. Please click again in a moment.',
+  );
+}
+
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 
 export async function registerWithEmail(params: {
@@ -31,42 +108,14 @@ export async function registerWithEmail(params: {
   displayName?: string;
   phone?: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  const res = await fetch('/api/auth/register', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify(params),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Registration failed.');
-  }
-  setSessionToken(data.token);
-  return data as { token: string; user: UserProfile };
+  return postAuthJson('/api/auth/register', params, 'Registration failed. Please try again.');
 }
 
 export async function loginWithEmail(params: {
   email: string;
   password: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify(params),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Sign in failed.');
-  }
-  setSessionToken(data.token);
-  return data as { token: string; user: UserProfile };
+  return postAuthJson('/api/auth/login', params, 'Sign in failed. Please check your credentials.');
 }
 
 export async function logOut(): Promise<void> {

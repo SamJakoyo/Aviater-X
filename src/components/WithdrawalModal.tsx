@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { X, ArrowUpRight, Loader2, CheckCircle2, Clock } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch, parseJsonSafe } from '../lib/firebase.ts';
 import type { UserProfile, WithdrawalRecord } from '../types.ts';
 
 interface WithdrawalModalProps {
@@ -70,9 +70,12 @@ export default function WithdrawalModal({
           amountKes: parsedAmount,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Could not submit withdrawal.');
+      const { parsed: data } = await parseJsonSafe<{
+        withdrawal?: WithdrawalRecord;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.withdrawal) {
+        setError(data?.error || 'Could not submit withdrawal right now. Please try again.');
         return;
       }
       setSubmittedRecord(data.withdrawal);
