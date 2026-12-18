@@ -2939,6 +2939,32 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
         return;
       }
     }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const pgRes = await pool
+        .query(
+          'SELECT * FROM avx_mpesa_deposits WHERE checkout_request_id = $1 AND user_uid = $2 LIMIT 1',
+          [checkoutRequestId, identity.uid],
+        )
+        .catch(() => null);
+      const row = pgRes?.rows?.[0];
+      if (row && row.status !== 'PENDING') {
+        res.json({
+          status: row.status,
+          transaction: {
+            checkoutRequestId: row.checkout_request_id,
+            merchantRequestId: row.merchant_request_id,
+            amountKes: Number(row.amount_kes),
+            phone: row.phone,
+            mpesaReceipt: row.mpesa_receipt,
+            status: row.status,
+          },
+          resultDesc: row.result_desc || undefined,
+        });
+        return;
+      }
+    }
   }
 
   // 2. Actively query Safaricom Daraja STK Push Query API if configured
@@ -2989,6 +3015,16 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
             })
             .then(() => undefined, () => undefined);
         }
+      }
+    } else if (isPostgresEnabled) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        await pool
+          .query(
+            `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+            [queryRes.resultDesc || 'Cancelled or failed.', checkoutRequestId],
+          )
+          .catch(() => undefined);
       }
     }
     res.json({
@@ -3129,6 +3165,16 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
           .eq('checkout_request_id', verified.checkoutRequestId)
           .eq('status', 'PENDING');
       }
+    } else if (isPostgresEnabled) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        await pool
+          .query(
+            `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+            ['Request cancelled by user.', verified.checkoutRequestId],
+          )
+          .catch(() => undefined);
+      }
     }
 
     res.json({
@@ -3186,6 +3232,124 @@ app.post('/api/payments/withdraw', async (req, res) => {
       res.status(201).json({ withdrawal: data });
       return;
     }
+  } else if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
+    if (sbAdmin) {
+      const { data: prof } = await sbAdmin
+        .from('profiles')
+        .select('real_balance, status')
+        .eq('id', identity.uid)
+        .maybeSingle();
+      if (!prof || prof.status !== 'ACTIVE' || Number(prof.real_balance ?? 0) < amountKes) {
+        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
+        return;
+      }
+      const balanceAfter = Number((Number(prof.real_balance) - amountKes).toFixed(2));
+      const { data: updatedProf, error: debitErr } = await sbAdmin
+        .from('profiles')
+        .update({ real_balance: balanceAfter, updated_at: new Date().toISOString() })
+        .eq('id', identity.uid)
+        .gte('real_balance', amountKes)
+        .select('real_balance')
+        .maybeSingle();
+      if (debitErr || !updatedProf) {
+        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
+        return;
+      }
+      const taxAmountKes = Number((amountKes * 0.3).toFixed(2));
+      const netPayoutKes = Number((amountKes - taxAmountKes).toFixed(2));
+      const referenceCode = `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const { data: wdRow, error: wdErr } = await sbAdmin
+        .from('withdrawal_requests')
+        .insert({
+          user_id: identity.uid,
+          reference_code: referenceCode,
+          phone: normalizedPhone,
+          gross_amount_kes: amountKes,
+          tax_amount_kes: taxAmountKes,
+          net_payout_kes: netPayoutKes,
+          processing_window: '3-5 hours',
+          status: 'PROCESSING',
+        })
+        .select('id, reference_code, phone, gross_amount_kes, processing_window, status, created_at')
+        .single();
+      if (wdErr || !wdRow) {
+        await sbAdmin
+          .from('profiles')
+          .update({ real_balance: Number(prof.real_balance), updated_at: new Date().toISOString() })
+          .eq('id', identity.uid);
+        res.status(400).json({ error: wdErr?.message || 'Could not record withdrawal request.' });
+        return;
+      }
+      res.status(201).json({
+        withdrawal: {
+          id: Number(wdRow.id),
+          referenceCode: wdRow.reference_code,
+          phone: wdRow.phone,
+          grossAmountKes: Number(wdRow.gross_amount_kes),
+          processingWindow: wdRow.processing_window,
+          status: wdRow.status,
+          createdAt: wdRow.created_at,
+          balanceAfter,
+        },
+      });
+      return;
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const debitRes = await pool
+        .query(
+          `UPDATE avx_users
+              SET real_balance = ROUND((real_balance - $1)::numeric, 2),
+                  updated_at = NOW()
+            WHERE uid = $2 AND status = 'ACTIVE' AND real_balance >= $1
+            RETURNING real_balance`,
+          [amountKes, identity.uid],
+        )
+        .catch(() => null);
+      if (!debitRes || debitRes.rows.length === 0) {
+        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
+        return;
+      }
+      const balanceAfter = Number(debitRes.rows[0].real_balance ?? 0);
+      const taxAmountKes = Number((amountKes * 0.3).toFixed(2));
+      const netPayoutKes = Number((amountKes - taxAmountKes).toFixed(2));
+      const referenceCode = `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const insRes = await pool
+        .query(
+          `INSERT INTO avx_withdrawals
+             (user_uid, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status)
+           VALUES ($1, $2, $3, $4, $5, $6, '3-5 hours', 'PROCESSING')
+           RETURNING id, reference_code, phone, gross_amount_kes, processing_window, status, created_at`,
+          [identity.uid, referenceCode, normalizedPhone, amountKes, taxAmountKes, netPayoutKes],
+        )
+        .catch(() => null);
+      const wdRow = insRes?.rows?.[0];
+      if (!wdRow) {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [amountKes, identity.uid],
+          )
+          .catch(() => undefined);
+        res.status(500).json({ error: 'Could not save withdrawal request.' });
+        return;
+      }
+      res.status(201).json({
+        withdrawal: {
+          id: Number(wdRow.id),
+          referenceCode: String(wdRow.reference_code),
+          phone: String(wdRow.phone),
+          grossAmountKes: Number(wdRow.gross_amount_kes),
+          processingWindow: String(wdRow.processing_window),
+          status: String(wdRow.status),
+          createdAt: new Date(wdRow.created_at).toISOString(),
+          balanceAfter,
+        },
+      });
+      return;
+    }
   }
 
   res.status(400).json({
@@ -3203,7 +3367,7 @@ app.get('/api/payments/history', async (req, res) => {
   let payments: unknown[] = [];
   let withdrawals: unknown[] = [];
   if (isSupabaseEnabled) {
-    const sb = createSupabaseForRequest(identity.accessToken);
+    const sb = createSupabaseAdminClient() || createSupabaseForRequest(identity.accessToken);
     if (sb) {
       const [depRes, wdRes] = await Promise.all([
         sb.from('mpesa_deposits').select('*').eq('user_id', identity.uid).order('created_at', { ascending: false }).limit(50),
@@ -3216,6 +3380,23 @@ app.get('/api/payments/history', async (req, res) => {
       ]);
       if (Array.isArray(depRes.data)) payments = depRes.data;
       if (Array.isArray(wdRes.data)) withdrawals = wdRes.data;
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const [depRes, wdRes] = await Promise.all([
+        pool
+          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 50', [identity.uid])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query(
+            'SELECT id, reference_code, phone, gross_amount_kes, processing_window, status, created_at FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30',
+            [identity.uid],
+          )
+          .catch(() => ({ rows: [] })),
+      ]);
+      payments = depRes.rows;
+      withdrawals = wdRes.rows;
     }
   }
 
@@ -4454,6 +4635,43 @@ app.patch('/api/admin/withdrawals/:id', async (req, res) => {
         return;
       }
       recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'withdrawal_requests', String(id));
+      res.json({ ok: true, id, status });
+      return;
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const exRes = await pool
+        .query('SELECT id, user_uid, gross_amount_kes, status FROM avx_withdrawals WHERE id = $1 LIMIT 1', [id])
+        .catch(() => null);
+      const existing = exRes?.rows?.[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Withdrawal request not found.' });
+        return;
+      }
+      if (existing.status !== 'PROCESSING') {
+        res.status(400).json({ error: `Withdrawal is already ${existing.status}.` });
+        return;
+      }
+      const upd = await pool
+        .query(
+          `UPDATE avx_withdrawals SET status = $1, updated_at = NOW() WHERE id = $2 AND status = 'PROCESSING' RETURNING id`,
+          [status, id],
+        )
+        .catch(() => null);
+      if (!upd || upd.rows.length === 0) {
+        res.status(400).json({ error: 'Withdrawal already processed.' });
+        return;
+      }
+      if (status === 'REJECTED') {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [Number(existing.gross_amount_kes), existing.user_uid],
+          )
+          .catch(() => undefined);
+      }
+      recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'avx_withdrawals', String(id));
       res.json({ ok: true, id, status });
       return;
     }
