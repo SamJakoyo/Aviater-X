@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
+  getSupabaseAccessToken,
   isSupabaseConfigured,
   supabaseLogin,
   supabaseRegister,
@@ -98,6 +99,9 @@ export function isStaticHost404(
   rawText: string,
   parsed: Record<string, unknown> | null,
 ): boolean {
+  if (parsed && parsed.fallbackToClient === true) {
+    return true;
+  }
   if (parsed && parsed.error === 'API endpoint not found.') {
     return false;
   }
@@ -714,6 +718,11 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
 
   if (memorySessionToken && !memorySessionToken.startsWith('static_')) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
+  } else if (isSupabaseConfigured) {
+    const sbToken = await getSupabaseAccessToken();
+    if (sbToken) {
+      headers.set('Authorization', `Bearer ${sbToken}`);
+    }
   } else {
     await waitForFirebaseAuthBrief();
     const user = auth.currentUser;

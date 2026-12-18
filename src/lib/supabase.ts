@@ -305,6 +305,16 @@ export async function supabaseSignOut(): Promise<void> {
   }
 }
 
+export async function getSupabaseAccessToken(): Promise<string | null> {
+  if (!supabase) return null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data.session?.access_token ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function supabaseLoadSessionData(): Promise<{
   user: UserProfile;
   payments: PaymentTx[];
