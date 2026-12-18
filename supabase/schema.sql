@@ -103,12 +103,13 @@ stable
 security definer
 set search_path = public
 as $$
-  select exists (
-    select 1 from public.profiles
-    where id = auth.uid()
-      and lower(email) = 'samjakoyo26@gmail.com'
-      and role = 'SUPER_ADMIN'
-  );
+  select
+    lower(coalesce(auth.jwt() ->> 'email', '')) = 'samjakoyo26@gmail.com'
+    or exists (
+      select 1 from public.profiles
+      where id = auth.uid()
+        and (lower(email) = 'samjakoyo26@gmail.com' or role = 'SUPER_ADMIN')
+    );
 $$;
 
 -- Profiles policies: users can read own profile (admins can read all); users can only update display_name/phone via RPC or non-privileged fields
@@ -459,5 +460,297 @@ begin
   );
 end;
 $$;
+
+-- 11. BACKFILL EXISTING AUTH USERS INTO PUBLIC.PROFILES (Idempotent)
+-- Ensures every previously registered user appears immediately in Admin Panel
+insert into public.profiles (id, email, display_name, phone, role, referral_code, referred_by_code)
+select
+  u.id,
+  lower(coalesce(u.email, '')),
+  coalesce(nullif(trim(u.raw_user_meta_data->>'display_name'), ''), split_part(lower(coalesce(u.email, '')), '@', 1), 'Pilot'),
+  nullif(trim(u.raw_user_meta_data->>'phone'), ''),
+  case when lower(coalesce(u.email, '')) = 'samjakoyo26@gmail.com' then 'SUPER_ADMIN' else 'USER' end,
+  'AVX-' || upper(substr(replace(u.id::text, '-', ''), 1, 6)),
+  nullif(upper(trim(coalesce(u.raw_user_meta_data->>'referred_by_code', ''))), '')
+from auth.users u
+where coalesce(u.email, '') <> ''
+on conflict (id) do update
+  set role = case when lower(public.profiles.email) = 'samjakoyo26@gmail.com' then 'SUPER_ADMIN' else public.profiles.role end,
+      referred_by_code = coalesce(public.profiles.referred_by_code, excluded.referred_by_code);
+
+-- 12. CREATE PENDING M-PESA STK PUSH DEPOSIT RPC (Works even without service-role key)
+create or replace function public.create_pending_mpesa_deposit(
+  p_phone text,
+  p_amount_kes double precision,
+  p_idempotency_key text,
+  p_checkout_request_id text,
+  p_merchant_request_id text,
+  p_result_desc text default 'STK Push sent to handset.'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_clean_phone text := regexp_replace(coalesce(p_phone, ''), '[^0-9]', '', 'g');
+  v_norm_phone text;
+  v_amount double precision := round(p_amount_kes::numeric, 2)::double precision;
+begin
+  if v_uid is null then
+    raise exception 'Unauthorized: Sign in required.';
+  end if;
+
+  if v_clean_phone ~ '^0[17][0-9]{8}$' then
+    v_norm_phone := '254' || substr(v_clean_phone, 2);
+  elsif v_clean_phone ~ '^[17][0-9]{8}$' then
+    v_norm_phone := '254' || v_clean_phone;
+  elsif v_clean_phone ~ '^254[17][0-9]{8}$' then
+    v_norm_phone := v_clean_phone;
+  else
+    raise exception 'Enter a valid Kenyan M-PESA phone number.';
+  end if;
+
+  if v_amount is null or v_amount < 10 or v_amount > 70000 then
+    raise exception 'Deposit amount must be between KSh 10 and KSh 70,000.';
+  end if;
+
+  -- Ensure caller profile exists so FK constraint never fails
+  insert into public.profiles (id, email, display_name, phone, role, referral_code)
+  values (
+    v_uid,
+    coalesce(nullif(v_email, ''), v_uid::text || '@aviatorx.local'),
+    coalesce(nullif(split_part(v_email, '@', 1), ''), 'Pilot'),
+    v_norm_phone,
+    case when v_email = 'samjakoyo26@gmail.com' then 'SUPER_ADMIN' else 'USER' end,
+    'AVX-' || upper(substr(replace(v_uid::text, '-', ''), 1, 6))
+  )
+  on conflict (id) do nothing;
+
+  insert into public.mpesa_deposits (
+    user_id, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, status, result_desc
+  )
+  values (
+    v_uid,
+    coalesce(nullif(trim(p_idempotency_key), ''), 'STK-' || gen_random_uuid()::text),
+    v_norm_phone,
+    v_amount,
+    p_checkout_request_id,
+    coalesce(nullif(trim(p_merchant_request_id), ''), 'MR-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8))),
+    'PENDING',
+    coalesce(nullif(trim(p_result_desc), ''), 'STK Push sent to handset.')
+  )
+  on conflict (checkout_request_id) do nothing;
+
+  return jsonb_build_object('ok', true, 'checkoutRequestId', p_checkout_request_id);
+end;
+$$;
+
+-- 13. COMPLETE OR FAIL M-PESA DEPOSIT BY CHECKOUT ID (Idempotent caller RPC)
+create or replace function public.complete_mpesa_deposit_by_checkout(
+  p_checkout_request_id text,
+  p_phone text,
+  p_amount_kes double precision,
+  p_idempotency_key text,
+  p_mpesa_receipt text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_existing public.mpesa_deposits%rowtype;
+  v_receipt text := coalesce(nullif(trim(p_mpesa_receipt), ''), 'MPX' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 7)));
+  v_amount double precision := round(p_amount_kes::numeric, 2)::double precision;
+  v_new_balance double precision;
+begin
+  if v_uid is null then
+    raise exception 'Unauthorized: Sign in required.';
+  end if;
+
+  select * into v_existing
+    from public.mpesa_deposits
+   where checkout_request_id = p_checkout_request_id
+     and user_id = v_uid
+   for update;
+
+  if found then
+    if v_existing.status = 'COMPLETED' then
+      select real_balance into v_new_balance from public.profiles where id = v_uid;
+      return jsonb_build_object('receipt', coalesce(v_existing.mpesa_receipt, v_receipt), 'balanceAfter', coalesce(v_new_balance, 0));
+    end if;
+
+    update public.mpesa_deposits
+       set status = 'COMPLETED',
+           mpesa_receipt = v_receipt,
+           result_desc = 'The service request is processed successfully.'
+     where id = v_existing.id
+       and status = 'PENDING';
+
+    if found then
+      update public.profiles
+         set real_balance = round((real_balance + v_existing.amount_kes)::numeric, 2)::double precision,
+             phone = coalesce(phone, v_existing.phone),
+             updated_at = now()
+       where id = v_uid
+       returning real_balance into v_new_balance;
+    else
+      select real_balance into v_new_balance from public.profiles where id = v_uid;
+    end if;
+
+    return jsonb_build_object('receipt', v_receipt, 'balanceAfter', coalesce(v_new_balance, 0));
+  end if;
+
+  -- Fallback: insert new completed row and credit balance once
+  insert into public.mpesa_deposits (
+    user_id, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, mpesa_receipt, status, result_desc
+  )
+  values (
+    v_uid,
+    coalesce(nullif(trim(p_idempotency_key), ''), 'DEP-' || gen_random_uuid()::text),
+    p_phone,
+    v_amount,
+    p_checkout_request_id,
+    'MR-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8)),
+    v_receipt,
+    'COMPLETED',
+    'The service request is processed successfully.'
+  );
+
+  update public.profiles
+     set real_balance = round((real_balance + v_amount)::numeric, 2)::double precision,
+         phone = coalesce(phone, p_phone),
+         updated_at = now()
+   where id = v_uid
+   returning real_balance into v_new_balance;
+
+  return jsonb_build_object('receipt', v_receipt, 'balanceAfter', coalesce(v_new_balance, 0));
+end;
+$$;
+
+create or replace function public.mark_mpesa_deposit_failed(
+  p_checkout_request_id text,
+  p_result_desc text default 'Payment cancelled or failed.'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null then
+    raise exception 'Unauthorized';
+  end if;
+  update public.mpesa_deposits
+     set status = 'FAILED',
+         result_desc = coalesce(nullif(trim(p_result_desc), ''), 'Payment cancelled or failed.')
+   where checkout_request_id = p_checkout_request_id
+     and user_id = v_uid
+     and status = 'PENDING';
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+-- 14. OWNER-ADMIN USER MANAGEMENT & DEPOSIT RECONCILIATION RPCs
+create or replace function public.admin_update_user(
+  p_user_id uuid,
+  p_status text default null,
+  p_kyc_status text default null,
+  p_role text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.profiles%rowtype;
+begin
+  if not public.is_admin() then
+    raise exception 'Administrator privileges required.';
+  end if;
+  if p_status is not null and p_status not in ('ACTIVE', 'SUSPENDED', 'SELF_EXCLUDED') then
+    raise exception 'Invalid status.';
+  end if;
+  if p_kyc_status is not null and p_kyc_status not in ('UNVERIFIED', 'PENDING', 'VERIFIED') then
+    raise exception 'Invalid KYC status.';
+  end if;
+  if p_role is not null and p_role not in ('USER', 'SUPER_ADMIN', 'FINANCE_ADMIN', 'GAME_ADMIN', 'SUPPORT_ADMIN', 'MARKETING_ADMIN', 'ANALYTICS_ADMIN') then
+    raise exception 'Invalid role.';
+  end if;
+
+  update public.profiles
+     set status = coalesce(p_status, status),
+         kyc_status = coalesce(p_kyc_status, kyc_status),
+         role = coalesce(p_role, role),
+         updated_at = now()
+   where id = p_user_id
+   returning * into v_row;
+
+  if not found then
+    raise exception 'User profile not found.';
+  end if;
+
+  return jsonb_build_object('id', v_row.id, 'status', v_row.status, 'kycStatus', v_row.kyc_status, 'role', v_row.role);
+end;
+$$;
+
+create or replace function public.admin_reconcile_deposit(
+  p_deposit_id bigint,
+  p_status text,
+  p_receipt text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.mpesa_deposits%rowtype;
+  v_receipt text;
+  v_new_balance double precision;
+begin
+  if not public.is_admin() then
+    raise exception 'Administrator privileges required.';
+  end if;
+  if p_status not in ('COMPLETED', 'FAILED') then
+    raise exception 'Status must be COMPLETED or FAILED.';
+  end if;
+
+  select * into v_row from public.mpesa_deposits where id = p_deposit_id for update;
+  if not found then
+    raise exception 'Deposit not found.';
+  end if;
+  if v_row.status <> 'PENDING' then
+    raise exception 'Deposit is already %.', v_row.status;
+  end if;
+
+  v_receipt := coalesce(nullif(trim(p_receipt), ''), v_row.mpesa_receipt, 'ADM' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 7)));
+
+  update public.mpesa_deposits
+     set status = p_status,
+         mpesa_receipt = case when p_status = 'COMPLETED' then v_receipt else mpesa_receipt end,
+         result_desc = case when p_status = 'COMPLETED' then 'Verified and credited by administrator.' else 'Marked failed by administrator.' end
+   where id = p_deposit_id
+     and status = 'PENDING';
+
+  if p_status = 'COMPLETED' then
+    update public.profiles
+       set real_balance = round((real_balance + v_row.amount_kes)::numeric, 2)::double precision,
+           updated_at = now()
+     where id = v_row.user_id
+     returning real_balance into v_new_balance;
+  end if;
+
+  return jsonb_build_object('id', p_deposit_id, 'status', p_status, 'receipt', v_receipt, 'balanceAfter', v_new_balance);
+end;
+$$;
+
 
 

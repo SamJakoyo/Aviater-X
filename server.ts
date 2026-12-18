@@ -1557,13 +1557,13 @@ async function startServer() {
         totalBetsCount,
         completedDepositAggs,
       ] = await Promise.all([
-        db.select().from(users).orderBy(desc(users.createdAt)).limit(500),
+        db.select().from(users).orderBy(desc(users.createdAt)).limit(1000),
         db.select().from(games).orderBy(games.id),
         db.select().from(gameRounds).orderBy(desc(gameRounds.roundNumber)).limit(30),
-        db.select().from(paymentTransactions).orderBy(desc(paymentTransactions.createdAt)).limit(100),
-        db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(50),
+        db.select().from(paymentTransactions).orderBy(desc(paymentTransactions.createdAt)).limit(500),
+        db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(200),
         db.select().from(promotionalCampaigns).orderBy(promotionalCampaigns.id),
-        db.select().from(referrals).orderBy(desc(referrals.createdAt)).limit(500),
+        db.select().from(referrals).orderBy(desc(referrals.createdAt)).limit(1000),
         db.select().from(aiReports).orderBy(desc(aiReports.createdAt)).limit(20),
         db.select().from(complianceSettings).where(eq(complianceSettings.key, 'global')),
         db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(60),
@@ -1725,8 +1725,31 @@ async function startServer() {
         (totalReferredDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
       );
 
+      const pendingPayments = allPayments.filter((p) => p.status === 'PENDING');
+      const enrichedPayments = allPayments.map((p) => {
+        const owner = userById.get(p.userId);
+        return {
+          ...p,
+          userUid: owner?.uid,
+          userName: owner?.displayName,
+          userEmail: owner?.email,
+        };
+      });
+      const enrichedWithdrawals = allWithdrawals.map((w) => {
+        const owner = userById.get(w.userId);
+        return {
+          ...w,
+          userUid: owner?.uid,
+          userName: owner?.displayName,
+          userEmail: owner?.email,
+        };
+      });
+
       res.json({
         admin: { id: admin.id, email: admin.email, role: admin.role },
+        dataSource: 'cloudSql',
+        dataWarning: null,
+        mpesaEnv: (process.env['MPESA_ENV'] || '').trim().toLowerCase() === 'production' ? 'PRODUCTION' : 'SANDBOX',
         kpis: {
           totalUsers: allUsers.length,
           activeUsers: allUsers.filter((u) => u.status === 'ACTIVE').length,
@@ -1735,6 +1758,7 @@ async function startServer() {
           totalBets: totalBetsCount[0]?.total ?? 0,
           totalPayments: allPayments.length,
           completedPayments: completedPayments.length,
+          pendingPayments: pendingPayments.length,
           failedPayments: allPayments.filter((p) => p.status === 'FAILED').length,
           totalSandboxDeposited,
           totalAiReports: allReports.length,
@@ -1748,8 +1772,8 @@ async function startServer() {
         users: allUsers.map((u) => sanitizeUser(u)),
         games: allGames.filter((g) => g.slug === 'aviator-x'),
         rounds: recentRounds,
-        payments: allPayments,
-        withdrawals: allWithdrawals,
+        payments: enrichedPayments,
+        withdrawals: enrichedWithdrawals,
         promotions: allPromos,
         referrals: enrichedAdminReferrals,
         influencerStats,
@@ -1843,6 +1867,97 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/admin/payments/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const admin = await resolveAdminUser(req, ['FINANCE_ADMIN', 'SUPER_ADMIN']);
+      if (!admin) {
+        res.status(403).json({ error: 'Finance or Super Administrator permissions required.' });
+        return;
+      }
+      const targetId = Number(req.params.id);
+      const nextStatus = String(req.body?.status || '').toUpperCase();
+      const customReceipt =
+        typeof req.body?.mpesaReceipt === 'string' ? req.body.mpesaReceipt.trim().slice(0, 32) : '';
+
+      if (!Number.isFinite(targetId) || !['COMPLETED', 'FAILED'].includes(nextStatus)) {
+        res.status(400).json({ error: 'Status must be COMPLETED or FAILED.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(paymentTransactions)
+        .where(eq(paymentTransactions.id, targetId));
+      if (!existing) {
+        res.status(404).json({ error: 'Deposit transaction not found.' });
+        return;
+      }
+      if (existing.status !== 'PENDING') {
+        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+        return;
+      }
+
+      const receipt =
+        nextStatus === 'COMPLETED'
+          ? customReceipt || existing.mpesaReceipt || `ADM${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+          : existing.mpesaReceipt;
+
+      const [updated] = await db
+        .update(paymentTransactions)
+        .set({
+          status: nextStatus,
+          mpesaReceipt: receipt,
+          resultCode: nextStatus === 'COMPLETED' ? 0 : 1032,
+          resultDesc:
+            nextStatus === 'COMPLETED'
+              ? 'Verified and credited by administrator.'
+              : 'Marked failed by administrator.',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(paymentTransactions.id, targetId), eq(paymentTransactions.status, 'PENDING')))
+        .returning();
+
+      if (!updated) {
+        res.status(409).json({ error: 'Deposit was already processed.' });
+        return;
+      }
+
+      if (nextStatus === 'COMPLETED') {
+        await recordDoubleEntry({
+          userId: existing.userId,
+          accountType: 'SANDBOX_CASH',
+          direction: 'CREDIT',
+          amount: existing.amountKes,
+          referenceType: 'MPESA_DEPOSIT',
+          referenceId: receipt || existing.checkoutRequestId,
+          description: `M-PESA Deposit Verified (${receipt || existing.checkoutRequestId})`,
+        });
+        await db.insert(notifications).values({
+          userId: existing.userId,
+          title: 'M-PESA Deposit Credited',
+          message: `Your deposit of KSh ${existing.amountKes.toLocaleString()} (Ref: ${receipt}) has been credited to your Real balance.`,
+          category: 'PAYMENT',
+        });
+      }
+
+      await logAudit({
+        actorUserId: admin.id,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: `ADMIN_DEPOSIT_${nextStatus}`,
+        targetType: 'payment_transactions',
+        targetId: String(targetId),
+        details: { amountKes: existing.amountKes, receipt, checkoutRequestId: existing.checkoutRequestId },
+        ipAddress: req.ip,
+      });
+
+      res.json({ payment: updated });
+    } catch (error) {
+      console.error('PATCH /api/admin/payments/:id error:', error);
+      res.status(500).json({ error: 'Unable to reconcile deposit.' });
+    }
+  });
+
   app.patch('/api/admin/users/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const admin = await resolveAdminUser(req, ['SUPPORT_ADMIN', 'SUPER_ADMIN']);
@@ -1851,10 +1966,11 @@ async function startServer() {
         return;
       }
       const targetId = Number(req.params.id);
-      const { status, kycStatus, role } = req.body as {
+      const { status, kycStatus, role, uid } = req.body as {
         status?: string;
         kycStatus?: string;
         role?: string;
+        uid?: string;
       };
       const updates: Partial<typeof users.$inferInsert> = {};
       if (status && ['ACTIVE', 'SUSPENDED', 'SELF_EXCLUDED'].includes(status)) {
@@ -1867,11 +1983,21 @@ async function startServer() {
         updates.role = role;
       }
 
+      if (Object.keys(updates).length === 0) {
+        res.status(400).json({ error: 'No valid updates provided.' });
+        return;
+      }
+
       const [updated] = await db
         .update(users)
         .set(updates)
-        .where(eq(users.id, targetId))
+        .where(Number.isFinite(targetId) ? eq(users.id, targetId) : eq(users.uid, String(uid || '')))
         .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
 
       await logAudit({
         actorUserId: admin.id,
@@ -1879,7 +2005,7 @@ async function startServer() {
         actorRole: admin.role,
         action: 'ADMIN_USER_UPDATED',
         targetType: 'users',
-        targetId: String(targetId),
+        targetId: String(updated.id),
         details: updates as Record<string, unknown>,
         ipAddress: req.ip,
       });

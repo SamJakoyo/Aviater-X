@@ -36,6 +36,8 @@ import {
 } from '../lib/firebase.ts';
 import {
   isSupabaseConfigured,
+  supabaseAdminReconcileDeposit,
+  supabaseAdminUpdateUser,
   supabaseAdminUpdateWithdrawal,
   supabaseLoadAdminRecords,
 } from '../lib/supabase.ts';
@@ -75,6 +77,9 @@ type AdminTab =
 
 interface AdminOverviewData {
   admin: { id: number; email: string; role: string };
+  dataSource?: string;
+  dataWarning?: string | null;
+  mpesaEnv?: 'PRODUCTION' | 'SANDBOX';
   kpis: {
     totalUsers: number;
     activeUsers: number;
@@ -83,6 +88,7 @@ interface AdminOverviewData {
     totalBets: number;
     totalPayments: number;
     completedPayments: number;
+    pendingPayments?: number;
     failedPayments: number;
     totalSandboxDeposited: number;
     totalAiReports: number;
@@ -171,8 +177,15 @@ export default function AdminControlCenter({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<'ALL' | 'ACTIVE' | 'SUSPENDED' | 'DEPOSITED'>('ALL');
   const [influencerSearch, setInfluencerSearch] = useState('');
   const [depositedOnlyFilter, setDepositedOnlyFilter] = useState(false);
+  const [showAllUsersCodes, setShowAllUsersCodes] = useState(false);
+  const [paymentSearch, setPaymentSearch] = useState('');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<'ALL' | 'COMPLETED' | 'PENDING' | 'FAILED'>('ALL');
+  const [liveAutoSync, setLiveAutoSync] = useState(true);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [staticMode, setStaticMode] = useState(false);
 
   // Live Website Checkups, Endpoint Diagnostics & Analytics state
@@ -222,6 +235,7 @@ export default function AdminControlCenter({
     const snap = localAviatorEngine.getSnapshot();
     const hedging = localAviatorEngine.getHedgingConfig();
     const completedPayments = paymentsList.filter((p) => p.status === 'COMPLETED');
+    const pendingPayments = paymentsList.filter((p) => p.status === 'PENDING');
     const failedPayments = paymentsList.filter((p) => p.status === 'FAILED');
     const totalDeposited = completedPayments.reduce((acc, p) => acc + Number(p.amountKes || 0), 0);
 
@@ -231,6 +245,9 @@ export default function AdminControlCenter({
         email: user?.email || 'samjakoyo26@gmail.com',
         role: 'SUPER_ADMIN',
       },
+      dataSource: isSupabaseConfigured ? 'supabaseClient' : 'localFallback',
+      dataWarning: sbRecords?.warning || null,
+      mpesaEnv: 'SANDBOX',
       kpis: {
         totalUsers: usersList.length,
         activeUsers: usersList.filter((u) => u.status === 'ACTIVE').length,
@@ -239,6 +256,7 @@ export default function AdminControlCenter({
         totalBets: snap.bets.length,
         totalPayments: paymentsList.length,
         completedPayments: completedPayments.length,
+        pendingPayments: pendingPayments.length,
         failedPayments: failedPayments.length,
         totalSandboxDeposited: totalDeposited,
         totalAiReports: 0,
@@ -336,14 +354,15 @@ export default function AdminControlCenter({
     };
   };
 
-  const fetchOverview = async () => {
+  const fetchOverview = async (silent = false) => {
     if (!isOwnerAdmin(user)) {
       setError('Administrator authorization required.');
       setLoading(false);
       return;
     }
 
-    setLoading(true);
+    if (!silent) setLoading(true);
+    setSyncing(true);
     setError(null);
     try {
       const res = await authFetch('/api/admin/overview');
@@ -359,6 +378,7 @@ export default function AdminControlCenter({
         const fallback = await buildFallbackOverview();
         setStaticMode(true);
         setData(fallback);
+        setLastSyncedAt(new Date().toLocaleTimeString());
         setHedgingFactorDraft(fallback.engineHealth.hedgingFactor);
         setMaxPayoutCapDraft(String(fallback.engineHealth.maxPayoutCapKes));
         return;
@@ -369,6 +389,7 @@ export default function AdminControlCenter({
       }
       setStaticMode(false);
       setData(json);
+      setLastSyncedAt(new Date().toLocaleTimeString());
       if (typeof json.engineHealth?.hedgingFactor === 'number') {
         setHedgingFactorDraft(json.engineHealth.hedgingFactor);
       }
@@ -384,10 +405,12 @@ export default function AdminControlCenter({
       const fallback = await buildFallbackOverview();
       setStaticMode(true);
       setData(fallback);
+      setLastSyncedAt(new Date().toLocaleTimeString());
       setHedgingFactorDraft(fallback.engineHealth.hedgingFactor);
       setMaxPayoutCapDraft(String(fallback.engineHealth.maxPayoutCapKes));
     } finally {
       setLoading(false);
+      setSyncing(false);
     }
   };
 
@@ -408,6 +431,14 @@ export default function AdminControlCenter({
   }, [user?.email, user?.uid]);
 
   useEffect(() => {
+    if (!liveAutoSync || !isOwnerAdmin(user)) return;
+    const id = setInterval(() => {
+      void fetchOverview(true);
+    }, 15000);
+    return () => clearInterval(id);
+  }, [liveAutoSync, user?.email, user?.uid]);
+
+  useEffect(() => {
     if (!autoCheck) return;
     const id = setInterval(() => {
       void runCheckup();
@@ -417,17 +448,67 @@ export default function AdminControlCenter({
 
   const flash = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 4000);
+    setTimeout(() => setToast(null), 5000);
   };
 
-  const updateUser = async (id: number, patch: Record<string, unknown>) => {
-    const res = await authFetch(`/api/admin/users/${id}`, {
+  const updateUser = async (target: UserProfile, patch: Record<string, unknown>) => {
+    if (staticMode && isSupabaseConfigured) {
+      const res = await supabaseAdminUpdateUser({
+        uid: target.uid,
+        status: typeof patch.status === 'string' ? patch.status : undefined,
+        kycStatus: typeof patch.kycStatus === 'string' ? patch.kycStatus : undefined,
+        role: typeof patch.role === 'string' ? patch.role : undefined,
+      });
+      if (res.ok) {
+        flash(`Updated ${target.email} successfully.`);
+        await fetchOverview(true);
+      } else {
+        flash(res.error || 'Could not update user.');
+      }
+      return;
+    }
+
+    const res = await authFetch(`/api/admin/users/${target.id}`, {
       method: 'PATCH',
-      body: JSON.stringify(patch),
+      body: JSON.stringify({ ...patch, uid: target.uid, email: target.email }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
-      flash('User updated & immutable audit log recorded.');
-      await fetchOverview();
+      flash(`Updated ${target.email} & recorded audit log.`);
+      await fetchOverview(true);
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not update user.'));
+    }
+  };
+
+  const reconcileDeposit = async (payment: PaymentTx, status: 'COMPLETED' | 'FAILED') => {
+    if (staticMode && isSupabaseConfigured) {
+      const res = await supabaseAdminReconcileDeposit({ id: payment.id, status });
+      if (res.ok) {
+        flash(`Deposit #${payment.id} marked ${status}.`);
+        await fetchOverview(true);
+        await onGlobalRefresh();
+      } else {
+        flash(res.error || 'Could not update deposit status.');
+      }
+      return;
+    }
+
+    const res = await authFetch(`/api/admin/payments/${payment.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
+    if (res.ok) {
+      flash(
+        status === 'COMPLETED'
+          ? `Deposit KSh ${payment.amountKes.toLocaleString()} verified & credited to user balance.`
+          : `Deposit #${payment.id} marked FAILED.`,
+      );
+      await fetchOverview(true);
+      await onGlobalRefresh();
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not update deposit.'));
     }
   };
 
@@ -437,10 +518,13 @@ export default function AdminControlCenter({
       method: 'PATCH',
       body: JSON.stringify({ status: nextStatus }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       flash(`${g.name} set to ${nextStatus}.`);
-      await fetchOverview();
+      await fetchOverview(true);
       await onGlobalRefresh();
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not update game status.'));
     }
   };
 
@@ -455,12 +539,15 @@ export default function AdminControlCenter({
         ratePercent: Number(promoRate),
       }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       setPromoCode('');
       setPromoName('');
       flash('Campaign created in compliance-locked state (DISABLED_PENDING_APPROVAL).');
-      await fetchOverview();
+      await fetchOverview(true);
       await onGlobalRefresh();
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not create promotion campaign.'));
     }
   };
 
@@ -470,9 +557,12 @@ export default function AdminControlCenter({
       method: 'PATCH',
       body: JSON.stringify({ aiAssistantEnabled: !data.compliance.aiAssistantEnabled }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       flash('AI Assistant module setting updated.');
-      await fetchOverview();
+      await fetchOverview(true);
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not update AI module setting.'));
     }
   };
 
@@ -564,10 +654,13 @@ export default function AdminControlCenter({
       method: 'PATCH',
       body: JSON.stringify({ content: { ...existing, announcement: announcementDraft } }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       flash('Website banner updated & audited.');
-      await fetchOverview();
+      await fetchOverview(true);
       await onGlobalRefresh();
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not update website banner.'));
     }
   };
 
@@ -580,9 +673,12 @@ export default function AdminControlCenter({
         content: { ...existing, iosVersion: iosVersionDraft, androidVersion: androidVersionDraft },
       }),
     });
+    const { parsed } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       flash('Mobile app configuration saved & audited.');
-      await fetchOverview();
+      await fetchOverview(true);
+    } else {
+      flash(extractErrorMessage(parsed?.error, 'Could not save mobile configuration.'));
     }
   };
 
@@ -620,11 +716,40 @@ export default function AdminControlCenter({
     );
   }
 
-  const filteredUsers = data.users.filter(
-    (u) =>
-      u.email.toLowerCase().includes(userSearch.toLowerCase()) ||
-      u.displayName.toLowerCase().includes(userSearch.toLowerCase()),
-  );
+  // Build per-user completed deposit totals for Users table
+  const depositedByUserKey = new Map<string, number>();
+  for (const p of data.payments) {
+    if (p.status !== 'COMPLETED') continue;
+    const key = p.userUid || p.userEmail?.toLowerCase() || '';
+    if (key) {
+      depositedByUserKey.set(key, (depositedByUserKey.get(key) || 0) + Number(p.amountKes || 0));
+    }
+  }
+
+  const filteredUsers = data.users.filter((u) => {
+    const q = userSearch.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      u.email.toLowerCase().includes(q) ||
+      u.displayName.toLowerCase().includes(q) ||
+      (u.phone || '').toLowerCase().includes(q) ||
+      u.referralCode.toLowerCase().includes(q) ||
+      (u.referredByCode || '').toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (userFilter === 'ACTIVE') return u.status === 'ACTIVE';
+    if (userFilter === 'SUSPENDED') return u.status !== 'ACTIVE';
+    if (userFilter === 'DEPOSITED') {
+      const dep = depositedByUserKey.get(u.uid) || depositedByUserKey.get(u.email.toLowerCase()) || 0;
+      return dep > 0 || u.sandboxCashBalance > 0;
+    }
+    return true;
+  });
+
+  const pendingPaymentsCount =
+    data.kpis.pendingPayments ?? data.payments.filter((p) => p.status === 'PENDING').length;
+  const processingWithdrawalsCount = (data.withdrawals || []).filter(
+    (w) => w.status === 'PROCESSING',
+  ).length;
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[#080A10] text-white pb-20 md:pb-12">
@@ -636,43 +761,101 @@ export default function AdminControlCenter({
               AVIATOR X CONTROL CENTER
             </div>
             <div className="text-xs text-[#9299A6] truncate">{data.admin.email}</div>
-            <div className="text-[11px] font-mono text-[#F12E3B] pt-1">{data.admin.role}</div>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[11px] font-mono text-[#F12E3B]">{data.admin.role}</span>
+              <span className="text-[10px] font-mono text-[#28A909]">
+                {data.kpis.totalUsers} users · {data.kpis.totalPayments} deposits
+              </span>
+            </div>
           </div>
 
           <nav className="rounded-xl bg-[#141720] border border-white/10 p-2 space-y-1">
-            {ADMIN_TABS.map(({ id, label, Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`w-full px-3 py-2 rounded-lg text-left text-xs font-medium flex items-center gap-2.5 transition-colors cursor-pointer ${
-                  tab === id
-                    ? 'bg-[#F12E3B] text-white'
-                    : 'text-[#C5CAD3] hover:bg-white/5 hover:text-white'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{label}</span>
-              </button>
-            ))}
+            {ADMIN_TABS.map(({ id, label, Icon }) => {
+              const badge =
+                id === 'users'
+                  ? data.users.length
+                  : id === 'referrals'
+                    ? (data.influencerStats || []).length
+                    : id === 'payments'
+                      ? data.payments.length
+                      : null;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  className={`w-full px-3 py-2 rounded-lg text-left text-xs font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                    tab === id
+                      ? 'bg-[#F12E3B] text-white'
+                      : 'text-[#C5CAD3] hover:bg-white/5 hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{label}</span>
+                  </span>
+                  {badge !== null && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
+                        tab === id ? 'bg-black/25 text-white' : 'bg-white/5 text-[#9299A6]'
+                      }`}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </nav>
         </aside>
 
         {/* Main Control Viewport */}
         <main className="lg:col-span-9 space-y-5">
-          <div className="flex items-center justify-between">
-            <h1 className="font-display font-bold text-2xl text-white">
-              {ADMIN_TABS.find((t) => t.id === tab)?.label}
-            </h1>
-            <button
-              type="button"
-              onClick={() => void fetchOverview()}
-              className="px-3.5 py-1.5 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-md text-xs text-[#C5CAD3] flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Sync</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="font-display font-bold text-2xl text-white">
+                {ADMIN_TABS.find((t) => t.id === tab)?.label}
+              </h1>
+              {lastSyncedAt && (
+                <div className="text-[11px] text-[#9299A6] mt-0.5">
+                  Last synced at {lastSyncedAt}
+                  {data.dataSource ? ` · Source: ${data.dataSource}` : ''}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setLiveAutoSync((v) => !v)}
+                className={`px-3 py-1.5 rounded-md border text-xs font-medium cursor-pointer ${
+                  liveAutoSync
+                    ? 'bg-[#28A909]/15 border-[#28A909]/40 text-[#28A909]'
+                    : 'bg-[#141720] border-white/10 text-[#9299A6]'
+                }`}
+              >
+                Live Sync (15s): {liveAutoSync ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void fetchOverview(true)}
+                className="px-3.5 py-1.5 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-md text-xs text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+            </div>
           </div>
+
+          {data.dataWarning && (
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-3">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-white">Database Sync Configuration Notice</div>
+                <p className="leading-relaxed">{data.dataWarning}</p>
+              </div>
+            </div>
+          )}
 
           {toast && (
             <div className="p-3 rounded-lg bg-[#16A34A]/15 border border-[#16A34A]/40 text-xs text-white">
@@ -685,36 +868,89 @@ export default function AdminControlCenter({
             <div className="space-y-6">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 {[
-                  { label: 'Registered Users', val: data.kpis.totalUsers },
-                  { label: 'Active Games', val: `${data.kpis.activeGames}/${data.kpis.totalGames}` },
-                  { label: 'Settled Bets', val: data.kpis.totalBets },
-                  { label: 'Real KES Deposited', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
-                  { label: 'Completed STK Pushes', val: data.kpis.completedPayments },
-                  { label: 'Failed STK Pushes', val: data.kpis.failedPayments },
+                  { label: 'Registered Users', val: data.kpis.totalUsers.toLocaleString(), accent: 'text-white' },
+                  { label: 'Active Accounts', val: data.kpis.activeUsers.toLocaleString(), accent: 'text-white' },
+                  {
+                    label: 'Total KES Deposited',
+                    val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}`,
+                    accent: 'text-[#28A909]',
+                  },
+                  { label: 'Completed Deposits', val: data.kpis.completedPayments.toLocaleString(), accent: 'text-[#28A909]' },
+                  { label: 'Pending STK Pushes', val: pendingPaymentsCount.toLocaleString(), accent: 'text-amber-400' },
+                  { label: 'Failed STK Pushes', val: data.kpis.failedPayments.toLocaleString(), accent: 'text-[#F12E3B]' },
                   {
                     label: 'Deposited Referrals',
                     val: `${data.kpis.totalDepositedReferrals ?? data.referrals.filter((r) => r.hasDeposited).length} / ${data.kpis.totalReferredUsers ?? data.referrals.length}`,
+                    accent: 'text-white',
                   },
                   {
                     label: 'Influencer Revenue (35%)',
                     val: `KSh ${(data.kpis.totalInfluencerRevenueKes ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+                    accent: 'text-[#28A909]',
                   },
                 ].map((m) => (
                   <div key={m.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
                     <div className="text-xs text-[#9299A6]">{m.label}</div>
-                    <div className="font-mono font-bold text-xl tabular-nums text-white mt-1">
+                    <div className={`font-mono font-bold text-xl tabular-nums mt-1 ${m.accent}`}>
                       {m.val}
                     </div>
                   </div>
                 ))}
               </div>
 
+              {/* Quick Jump Monitoring Panels */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setTab('users')}
+                  className="p-4 rounded-xl bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 text-left space-y-1.5 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">Registered Users</span>
+                    <Users className="w-4 h-4 text-[#F12E3B]" />
+                  </div>
+                  <div className="text-xs text-[#9299A6]">
+                    View all {data.users.length} accounts, Demo &amp; Real balances, referral codes, and KYC status.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setTab('referrals')}
+                  className="p-4 rounded-xl bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 text-left space-y-1.5 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">Influencers &amp; Referrals</span>
+                    <Share2 className="w-4 h-4 text-[#28A909]" />
+                  </div>
+                  <div className="text-xs text-[#9299A6]">
+                    Track {(data.influencerStats || []).length} active influencers, referred clients who deposited, and 35% payouts.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setTab('payments')}
+                  className="p-4 rounded-xl bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 text-left space-y-1.5 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">M-PESA Deposits &amp; Withdrawals</span>
+                    <CreditCard className="w-4 h-4 text-amber-400" />
+                  </div>
+                  <div className="text-xs text-[#9299A6]">
+                    Monitor all {data.payments.length} STK Push deposits ({pendingPaymentsCount} pending) &amp; {processingWithdrawalsCount} pending withdrawals.
+                  </div>
+                </button>
+              </div>
+
               <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-2 text-xs text-[#C5CAD3]">
                 <div className="font-display font-bold text-base text-white">
-                  Compliance &amp; Production Lock Summary
+                  Platform &amp; Settlement Status
                 </div>
                 <p>
-                  Real-Money Gaming: <strong>DISABLED</strong> · M-PESA Production Settlement: <strong>DISABLED (Sandbox Active)</strong> · Deposit-Linked Promotions: <strong>DISABLED_PENDING_APPROVAL</strong> · Live Game Outcome Manipulation: <strong>STRICTLY PROHIBITED</strong>
+                  M-PESA Daraja Mode: <strong className="text-white">{data.mpesaEnv || (data.compliance?.mpesaProductionEnabled ? 'PRODUCTION' : 'SANDBOX')}</strong> ·
+                  Aviator Engine: <strong className="text-[#28A909]">{data.engineHealth.status}</strong> (Round #{data.engineHealth.currentRound}, {data.engineHealth.effectiveRtpPercent}% RTP) ·
+                  AI Odd Analyzer: <strong className="text-white">{data.compliance?.aiAssistantEnabled ? 'ENABLED' : 'DISABLED'}</strong>
                 </p>
               </div>
             </div>
@@ -1121,7 +1357,32 @@ export default function AdminControlCenter({
 
           {/* E. REFERRALS & INFLUENCER REVENUE MONITORING */}
           {tab === 'referrals' && (() => {
-            const influencers = data.influencerStats || [];
+            const activeInfluencers = data.influencerStats || [];
+            const activeByUid = new Map(activeInfluencers.map((inf) => [inf.referrerUid, inf]));
+            const allInfluencerRows: AdminInfluencerSummary[] = showAllUsersCodes
+              ? data.users
+                  .map(
+                    (u) =>
+                      activeByUid.get(u.uid) || {
+                        referrerId: u.id,
+                        referrerUid: u.uid,
+                        referrerName: u.displayName,
+                        referrerEmail: u.email,
+                        referralCode: u.referralCode,
+                        totalJoined: 0,
+                        depositedClientsCount: 0,
+                        totalClientDepositsKes: 0,
+                        influencerRevenueKes: 0,
+                      },
+                  )
+                  .sort(
+                    (a, b) =>
+                      b.influencerRevenueKes - a.influencerRevenueKes ||
+                      b.depositedClientsCount - a.depositedClientsCount ||
+                      b.totalJoined - a.totalJoined,
+                  )
+              : activeInfluencers;
+
             const allRefClients = data.referrals || [];
             const totalJoined = data.kpis.totalReferredUsers ?? allRefClients.length;
             const totalDepositedClients =
@@ -1133,7 +1394,7 @@ export default function AdminControlCenter({
               data.kpis.totalInfluencerRevenueKes ?? Number((totalClientDeposits * 0.35).toFixed(2));
 
             const q = influencerSearch.trim().toLowerCase();
-            const filteredInfluencers = influencers.filter(
+            const filteredInfluencers = allInfluencerRows.filter(
               (inf) =>
                 !q ||
                 inf.referrerName.toLowerCase().includes(q) ||
@@ -1157,7 +1418,7 @@ export default function AdminControlCenter({
                 {/* Summary KPIs */}
                 <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
                   {[
-                    { label: 'Active Influencers', val: influencers.length.toLocaleString(), accent: 'text-white' },
+                    { label: 'Active Influencers', val: activeInfluencers.length.toLocaleString(), accent: 'text-white' },
                     { label: 'Joined via Links', val: totalJoined.toLocaleString(), accent: 'text-white' },
                     { label: 'Joined & Deposited', val: totalDepositedClients.toLocaleString(), accent: 'text-[#28A909]' },
                     {
@@ -1189,7 +1450,20 @@ export default function AdminControlCenter({
                     placeholder="Search by influencer, client email, or referral code..."
                     className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
                   />
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAllUsersCodes((v) => !v)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                        showAllUsersCodes
+                          ? 'bg-[#38BDF8]/20 border border-[#38BDF8]/50 text-[#38BDF8]'
+                          : 'bg-[#141720] border border-white/10 text-[#C5CAD3]'
+                      }`}
+                    >
+                      {showAllUsersCodes
+                        ? `All User Codes (${data.users.length})`
+                        : `Active Influencers (${activeInfluencers.length})`}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setDepositedOnlyFilter(false)}
@@ -1222,7 +1496,7 @@ export default function AdminControlCenter({
                       Influencer Performance &amp; Revenue (35% of Deposited Client Funds)
                     </span>
                     <span className="text-[11px] font-mono text-[#9299A6]">
-                      {filteredInfluencers.length} influencers
+                      {filteredInfluencers.length} {showAllUsersCodes ? 'accounts' : 'active influencers'}
                     </span>
                   </div>
                   <table className="w-full text-xs text-left">
@@ -1240,7 +1514,7 @@ export default function AdminControlCenter({
                       {filteredInfluencers.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="px-4 py-6 text-center text-[#9299A6]">
-                            No influencer referrals recorded yet.
+                            No influencer referrals recorded yet. Click &ldquo;Active Influencers&rdquo; above to toggle and inspect all registered users&apos; referral codes.
                           </td>
                         </tr>
                       ) : (
@@ -1344,62 +1618,146 @@ export default function AdminControlCenter({
           {/* D. USER MANAGEMENT */}
           {tab === 'users' && (
             <div className="space-y-4">
-              <input
-                type="text"
-                value={userSearch}
-                onChange={(e) => setUserSearch(e.target.value)}
-                placeholder="Search users by email or display name..."
-                className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
-              />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="Search by name, email, phone, or referral code..."
+                  className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      { id: 'ALL', label: `All (${data.users.length})` },
+                      { id: 'ACTIVE', label: 'Active' },
+                      { id: 'DEPOSITED', label: 'With Real Balance / Deposits' },
+                      { id: 'SUSPENDED', label: 'Suspended' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setUserFilter(f.id)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                        userFilter === f.id
+                          ? 'bg-[#F12E3B] text-white'
+                          : 'bg-[#141720] border border-white/10 text-[#C5CAD3]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-white">
+                    Registered Accounts ({filteredUsers.length} of {data.users.length})
+                  </span>
+                  <span className="text-[#9299A6]">Sorted newest first</span>
+                </div>
                 <table className="w-full text-xs text-left">
                   <thead className="bg-[#080A10] text-[#9299A6]">
                     <tr>
-                      <th className="px-4 py-2.5">User</th>
-                      <th className="px-4 py-2.5">Role</th>
-                      <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5">KYC</th>
+                      <th className="px-4 py-2.5">User &amp; Contact</th>
+                      <th className="px-4 py-2.5">Referral Info</th>
+                      <th className="px-4 py-2.5">Status / KYC</th>
+                      <th className="px-4 py-2.5 text-right">Demo KES</th>
                       <th className="px-4 py-2.5 text-right">Real KES</th>
+                      <th className="px-4 py-2.5 text-right">Deposited</th>
+                      <th className="px-4 py-2.5">Joined</th>
                       <th className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5">
-                    {filteredUsers.map((u) => (
-                      <tr key={u.id}>
-                        <td className="px-4 py-2.5">
-                          <div className="font-medium text-white">{u.displayName}</div>
-                          <div className="text-[11px] text-[#9299A6]">{u.email}</div>
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[#C5CAD3]">{u.role}</td>
-                        <td className="px-4 py-2.5">{u.status}</td>
-                        <td className="px-4 py-2.5">{u.kycStatus}</td>
-                        <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                          {u.sandboxCashBalance.toLocaleString()}
-                        </td>
-                        <td className="px-4 py-2.5 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void updateUser(u.id, {
-                                status: u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
-                              })
-                            }
-                            className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs cursor-pointer"
-                          >
-                            {u.status === 'ACTIVE' ? 'Suspend' : 'Reactivate'}
-                          </button>
-                          {u.kycStatus !== 'VERIFIED' && (
-                            <button
-                              type="button"
-                              onClick={() => void updateUser(u.id, { kycStatus: 'VERIFIED' })}
-                              className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] text-xs cursor-pointer"
-                            >
-                              Verify KYC
-                            </button>
-                          )}
+                    {filteredUsers.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6 text-center text-[#9299A6]">
+                          No registered users match this filter.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      filteredUsers.map((u) => {
+                        const userTotalDeposited =
+                          depositedByUserKey.get(u.uid) ||
+                          depositedByUserKey.get(u.email.toLowerCase()) ||
+                          0;
+                        return (
+                          <tr key={`${u.uid}-${u.id}`} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5">
+                              <div className="font-medium text-white flex items-center gap-1.5">
+                                <span>{u.displayName}</span>
+                                {u.role !== 'USER' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#F12E3B]/20 text-[#F12E3B] font-mono text-[10px]">
+                                    {u.role}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[#9299A6]">{u.email}</div>
+                              {u.phone && (
+                                <div className="text-[11px] font-mono text-[#C5CAD3]">{u.phone}</div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-[11px]">
+                              <div className="text-white">{u.referralCode}</div>
+                              {u.referredByCode ? (
+                                <div className="text-[#28A909]">Via: {u.referredByCode}</div>
+                              ) : (
+                                <div className="text-[#9299A6]">Direct</div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <div
+                                className={`font-semibold ${
+                                  u.status === 'ACTIVE' ? 'text-[#28A909]' : 'text-[#F12E3B]'
+                                }`}
+                              >
+                                {u.status}
+                              </div>
+                              <div className="text-[11px] text-[#9299A6]">KYC: {u.kycStatus}</div>
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[#C5CAD3]">
+                              {u.demoBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-white">
+                              {u.sandboxCashBalance.toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                              })}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[#28A909]">
+                              KSh {userTotalDeposited.toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-[11px] text-[#9299A6]">
+                              {new Date(u.createdAt).toLocaleDateString()}
+                            </td>
+                            <td className="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void updateUser(u, {
+                                    status: u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs cursor-pointer"
+                              >
+                                {u.status === 'ACTIVE' ? 'Suspend' : 'Reactivate'}
+                              </button>
+                              {u.kycStatus !== 'VERIFIED' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void updateUser(u, { kycStatus: 'VERIFIED' })}
+                                  className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] hover:bg-[#16A34A]/30 text-xs cursor-pointer"
+                                >
+                                  Verify KYC
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1734,105 +2092,269 @@ export default function AdminControlCenter({
             </form>
           )}
 
-          {/* H. PAYMENT MANAGEMENT */}
-          {tab === 'payments' && (
-            <div className="space-y-4">
-              <div className="p-4 rounded-lg bg-[#141720] border border-white/10 text-xs text-[#C5CAD3]">
-                Daraja Environment: <strong className="text-white">SANDBOX</strong> · Currency: <strong>KES</strong> · Min Deposit: <strong>KSh 100</strong> · Production Go-Live: <strong className="text-[#F12E3B]">LOCKED (Awaiting Safaricom & Regulatory Approval)</strong>
-              </div>
-              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
-                <table className="w-full text-xs text-left font-mono tabular-nums">
-                  <thead className="bg-[#080A10] text-[#9299A6] font-sans">
-                    <tr>
-                      <th className="px-4 py-2.5">CheckoutRequestID</th>
-                      <th className="px-4 py-2.5">Phone</th>
-                      <th className="px-4 py-2.5 text-right">Amount</th>
-                      <th className="px-4 py-2.5">Receipt</th>
-                      <th className="px-4 py-2.5">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/5">
-                    {data.payments.map((p) => (
-                      <tr key={p.id}>
-                        <td className="px-4 py-2.5 text-[#C5CAD3]">{p.checkoutRequestId}</td>
-                        <td className="px-4 py-2.5">{p.phone}</td>
-                        <td className="px-4 py-2.5 text-right text-white">KSh {p.amountKes.toLocaleString()}</td>
-                        <td className="px-4 py-2.5">{p.mpesaReceipt || '—'}</td>
-                        <td className="px-4 py-2.5 font-sans font-semibold">{p.status}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+          {/* K. PAYMENT MANAGEMENT */}
+          {tab === 'payments' && (() => {
+            const pq = paymentSearch.trim().toLowerCase();
+            const filteredPayments = data.payments.filter((p) => {
+              if (paymentStatusFilter !== 'ALL' && p.status !== paymentStatusFilter) return false;
+              if (!pq) return true;
+              return (
+                (p.userEmail || '').toLowerCase().includes(pq) ||
+                (p.userName || '').toLowerCase().includes(pq) ||
+                (p.phone || '').toLowerCase().includes(pq) ||
+                (p.mpesaReceipt || '').toLowerCase().includes(pq) ||
+                (p.checkoutRequestId || '').toLowerCase().includes(pq)
+              );
+            });
 
-              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
-                <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
-                  Real Account Withdrawals (30% Withholding Breakdown · 3–5h Window)
+            return (
+              <div className="space-y-5">
+                {/* Deposit KPI Summary Strip */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
+                  <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                    <div className="text-[11px] text-[#9299A6]">Total Completed Volume</div>
+                    <div className="font-mono font-bold text-lg text-[#28A909] tabular-nums mt-1">
+                      KSh {data.kpis.totalSandboxDeposited.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                    <div className="text-[11px] text-[#9299A6]">Completed Deposits</div>
+                    <div className="font-mono font-bold text-lg text-white tabular-nums mt-1">
+                      {data.kpis.completedPayments}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                    <div className="text-[11px] text-[#9299A6]">Pending STK Pushes</div>
+                    <div className="font-mono font-bold text-lg text-amber-400 tabular-nums mt-1">
+                      {pendingPaymentsCount}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                    <div className="text-[11px] text-[#9299A6]">Failed / Cancelled</div>
+                    <div className="font-mono font-bold text-lg text-[#F12E3B] tabular-nums mt-1">
+                      {data.kpis.failedPayments}
+                    </div>
+                  </div>
                 </div>
-                <table className="w-full text-xs text-left font-mono tabular-nums">
-                  <thead className="bg-[#080A10] text-[#9299A6] font-sans">
-                    <tr>
-                      <th className="px-4 py-2.5">Ref</th>
-                      <th className="px-4 py-2.5">Phone</th>
-                      <th className="px-4 py-2.5 text-right">Requested</th>
-                      <th className="px-4 py-2.5 text-right">30% Withholding</th>
-                      <th className="px-4 py-2.5 text-right">Net Payout</th>
-                      <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/5">
-                    {(data.withdrawals || []).length === 0 ? (
+
+                <div className="p-3.5 rounded-lg bg-[#141720] border border-white/10 text-xs text-[#C5CAD3] flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    Daraja Environment:{' '}
+                    <strong className="text-white">
+                      {data.mpesaEnv || (data.compliance?.mpesaProductionEnabled ? 'PRODUCTION' : 'SANDBOX')}
+                    </strong>{' '}
+                    · Currency: <strong className="text-white">KES</strong> · Min Deposit:{' '}
+                    <strong className="text-white">KSh 10</strong>
+                  </div>
+                  <span className="text-[11px] text-[#9299A6]">
+                    Showing {filteredPayments.length} of {data.payments.length} deposits
+                  </span>
+                </div>
+
+                {/* Search + Status Filter */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <input
+                    type="text"
+                    value={paymentSearch}
+                    onChange={(e) => setPaymentSearch(e.target.value)}
+                    placeholder="Search deposits by user email, phone, receipt, or CheckoutRequestID..."
+                    className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(['ALL', 'COMPLETED', 'PENDING', 'FAILED'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setPaymentStatusFilter(st)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                          paymentStatusFilter === st
+                            ? 'bg-[#F12E3B] text-white'
+                            : 'bg-[#141720] border border-white/10 text-[#C5CAD3]'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                  <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                    Incoming M-PESA STK Push Deposits ({filteredPayments.length})
+                  </div>
+                  <table className="w-full text-xs text-left font-mono tabular-nums">
+                    <thead className="bg-[#080A10] text-[#9299A6] font-sans">
                       <tr>
-                        <td colSpan={7} className="px-4 py-5 text-center text-[#9299A6] font-sans">
-                          No withdrawal requests yet.
-                        </td>
+                        <th className="px-4 py-2.5">Date / Time</th>
+                        <th className="px-4 py-2.5">User</th>
+                        <th className="px-4 py-2.5">Phone</th>
+                        <th className="px-4 py-2.5 text-right">Amount</th>
+                        <th className="px-4 py-2.5">Receipt &amp; Checkout ID</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Action</th>
                       </tr>
-                    ) : (
-                      (data.withdrawals || []).map((w) => (
-                        <tr key={w.id}>
-                          <td className="px-4 py-2.5 text-white">{w.referenceCode}</td>
-                          <td className="px-4 py-2.5">{w.phone}</td>
-                          <td className="px-4 py-2.5 text-right text-white">
-                            KSh {w.grossAmountKes.toLocaleString()}
-                          </td>
-                          <td className="px-4 py-2.5 text-right text-[#F12E3B]">
-                            KSh {(w.taxAmountKes ?? w.grossAmountKes * 0.3).toLocaleString()}
-                          </td>
-                          <td className="px-4 py-2.5 text-right text-[#16A34A] font-bold">
-                            KSh {(w.netPayoutKes ?? w.grossAmountKes * 0.7).toLocaleString()}
-                          </td>
-                          <td className="px-4 py-2.5 font-sans font-semibold">{w.status}</td>
-                          <td className="px-4 py-2.5 text-right space-x-1.5 font-sans">
-                            {w.status === 'PROCESSING' ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => void updateWithdrawalStatus(w.id, 'COMPLETED')}
-                                  className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] hover:bg-[#16A34A]/30 text-[11px] font-semibold cursor-pointer"
-                                >
-                                  Approve
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void updateWithdrawalStatus(w.id, 'REJECTED')}
-                                  className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
-                                >
-                                  Reject
-                                </button>
-                              </>
-                            ) : (
-                              <span className="text-[#9299A6]">—</span>
-                            )}
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {filteredPayments.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="px-4 py-6 text-center text-[#9299A6] font-sans">
+                            No M-PESA deposits match this filter yet.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ) : (
+                        filteredPayments.map((p) => (
+                          <tr key={p.id} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5 text-[11px] text-[#9299A6] whitespace-nowrap">
+                              {new Date(p.createdAt).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5 font-sans">
+                              <div className="font-medium text-white">
+                                {p.userName || 'Registered Pilot'}
+                              </div>
+                              <div className="text-[11px] text-[#9299A6]">
+                                {p.userEmail || p.userUid || '—'}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-[#C5CAD3]">{p.phone}</td>
+                            <td className="px-4 py-2.5 text-right font-bold text-white">
+                              KSh {p.amountKes.toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <div className="text-white">{p.mpesaReceipt || '—'}</div>
+                              <div className="text-[10px] text-[#9299A6] truncate max-w-[190px]">
+                                {p.checkoutRequestId}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 font-sans">
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
+                                  p.status === 'COMPLETED'
+                                    ? 'bg-[#28A909]/20 text-[#28A909]'
+                                    : p.status === 'PENDING'
+                                      ? 'bg-amber-500/20 text-amber-400'
+                                      : 'bg-[#F12E3B]/20 text-[#F12E3B]'
+                                }`}
+                              >
+                                {p.status}
+                              </span>
+                              {p.resultDesc && (
+                                <div className="text-[10px] text-[#9299A6] mt-0.5 max-w-[180px] truncate">
+                                  {p.resultDesc}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-sans whitespace-nowrap space-x-1.5">
+                              {p.status === 'PENDING' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void reconcileDeposit(p, 'COMPLETED')}
+                                    className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] hover:bg-[#16A34A]/30 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Credit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void reconcileDeposit(p, 'FAILED')}
+                                    className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Fail
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-[#9299A6]">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                  <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                    Real Account Withdrawals (30% Withholding Breakdown · 3–5h Window)
+                  </div>
+                  <table className="w-full text-xs text-left font-mono tabular-nums">
+                    <thead className="bg-[#080A10] text-[#9299A6] font-sans">
+                      <tr>
+                        <th className="px-4 py-2.5">Date / Ref</th>
+                        <th className="px-4 py-2.5">User</th>
+                        <th className="px-4 py-2.5">Phone</th>
+                        <th className="px-4 py-2.5 text-right">Requested</th>
+                        <th className="px-4 py-2.5 text-right">30% Withholding</th>
+                        <th className="px-4 py-2.5 text-right">Net Payout</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {(data.withdrawals || []).length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-5 text-center text-[#9299A6] font-sans">
+                            No withdrawal requests yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        (data.withdrawals || []).map((w) => (
+                          <tr key={w.id} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5">
+                              <div className="text-white">{w.referenceCode}</div>
+                              <div className="text-[10px] text-[#9299A6]">
+                                {new Date(w.createdAt).toLocaleString()}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 font-sans">
+                              <div className="font-medium text-white">
+                                {w.userName || 'Registered Pilot'}
+                              </div>
+                              <div className="text-[11px] text-[#9299A6]">
+                                {w.userEmail || '—'}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5">{w.phone}</td>
+                            <td className="px-4 py-2.5 text-right text-white">
+                              KSh {w.grossAmountKes.toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-[#F12E3B]">
+                              KSh {(w.taxAmountKes ?? w.grossAmountKes * 0.3).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-[#16A34A] font-bold">
+                              KSh {(w.netPayoutKes ?? w.grossAmountKes * 0.7).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2.5 font-sans font-semibold">{w.status}</td>
+                            <td className="px-4 py-2.5 text-right space-x-1.5 font-sans whitespace-nowrap">
+                              {w.status === 'PROCESSING' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void updateWithdrawalStatus(w.id, 'COMPLETED')}
+                                    className="px-2.5 py-1 rounded bg-[#16A34A]/20 text-[#16A34A] hover:bg-[#16A34A]/30 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Approve
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void updateWithdrawalStatus(w.id, 'REJECTED')}
+                                    className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-[#9299A6]">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* I. PROMOTION MANAGEMENT */}
           {tab === 'promotions' && (

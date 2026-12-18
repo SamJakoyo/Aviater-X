@@ -540,23 +540,25 @@ export async function supabaseLoadAdminRecords(): Promise<{
   withdrawals: WithdrawalRecord[];
   referrals: AdminReferralClientRecord[];
   influencerStats: AdminInfluencerSummary[];
+  warning?: string | null;
 } | null> {
   if (!supabase) return null;
   try {
     const [profRes, depRes, wdRes] = await Promise.all([
-      supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(1000),
       supabase.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
       supabase
         .from('withdrawal_requests')
-        .select('id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
+        .select('id, user_id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
         .order('created_at', { ascending: false })
-        .limit(60),
+        .limit(200),
     ]);
 
     const users =
       !profRes.error && Array.isArray(profRes.data)
         ? (profRes.data as ProfileRow[]).map(mapProfileRow)
         : [];
+    const userByUid = new Map(users.map((u) => [u.uid, u]));
     const depositRows =
       !depRes.error && Array.isArray(depRes.data) ? (depRes.data as DepositRow[]) : [];
     const depositsByUid = new Map<string, number>();
@@ -566,42 +568,59 @@ export async function supabaseLoadAdminRecords(): Promise<{
       }
     }
 
-    const payments = depositRows.map((d) => ({
-      id: Number(d.id),
-      idempotencyKey: d.idempotency_key,
-      provider: 'MPESA',
-      environment: 'SANDBOX' as const,
-      phone: d.phone,
-      amountKes: Number(d.amount_kes),
-      currency: 'KES',
-      checkoutRequestId: d.checkout_request_id,
-      merchantRequestId: d.merchant_request_id,
-      mpesaReceipt: d.mpesa_receipt,
-      resultCode: d.status === 'COMPLETED' ? 0 : null,
-      resultDesc: d.result_desc,
-      status: (d.status as PaymentTx['status']) || 'COMPLETED',
-      accountCreditType: 'SANDBOX_CASH',
-      createdAt: d.created_at,
-    }));
+    const payments: PaymentTx[] = depositRows.map((d) => {
+      const owner = d.user_id ? userByUid.get(d.user_id) : undefined;
+      return {
+        id: Number(d.id),
+        userUid: d.user_id || undefined,
+        userName: owner?.displayName,
+        userEmail: owner?.email,
+        idempotencyKey: d.idempotency_key,
+        provider: 'MPESA',
+        environment: 'SANDBOX' as const,
+        phone: d.phone,
+        amountKes: Number(d.amount_kes),
+        currency: 'KES',
+        checkoutRequestId: d.checkout_request_id,
+        merchantRequestId: d.merchant_request_id,
+        mpesaReceipt: d.mpesa_receipt,
+        resultCode: d.status === 'COMPLETED' ? 0 : null,
+        resultDesc: d.result_desc,
+        status: (d.status as PaymentTx['status']) || 'COMPLETED',
+        accountCreditType: 'SANDBOX_CASH',
+        createdAt: d.created_at,
+      };
+    });
 
-    const withdrawals =
+    const withdrawals: WithdrawalRecord[] =
       !wdRes.error && Array.isArray(wdRes.data)
         ? (
             wdRes.data as (WithdrawalRow & {
+              user_id?: string;
               tax_amount_kes?: number;
               net_payout_kes?: number;
             })[]
-          ).map((w) => ({
-            id: Number(w.id),
-            referenceCode: w.reference_code,
-            phone: w.phone,
-            grossAmountKes: Number(w.gross_amount_kes),
-            taxAmountKes: Number(w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2))),
-            netPayoutKes: Number(w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2))),
-            processingWindow: w.processing_window || '3-5 hours',
-            status: (w.status as WithdrawalRecord['status']) || 'PROCESSING',
-            createdAt: w.created_at,
-          }))
+          ).map((w) => {
+            const owner = w.user_id ? userByUid.get(w.user_id) : undefined;
+            return {
+              id: Number(w.id),
+              userUid: w.user_id || undefined,
+              userName: owner?.displayName,
+              userEmail: owner?.email,
+              referenceCode: w.reference_code,
+              phone: w.phone,
+              grossAmountKes: Number(w.gross_amount_kes),
+              taxAmountKes: Number(
+                w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2)),
+              ),
+              netPayoutKes: Number(
+                w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2)),
+              ),
+              processingWindow: w.processing_window || '3-5 hours',
+              status: (w.status as WithdrawalRecord['status']) || 'PROCESSING',
+              createdAt: w.created_at,
+            };
+          })
         : [];
 
     const userByRefCode = new Map(users.map((u) => [u.referralCode.toUpperCase(), u]));
@@ -647,8 +666,12 @@ export async function supabaseLoadAdminRecords(): Promise<{
       inf.totalJoined += 1;
       if (hasDeposited) {
         inf.depositedClientsCount += 1;
-        inf.totalClientDepositsKes = Number((inf.totalClientDepositsKes + totalDepositedKes).toFixed(2));
-        inf.influencerRevenueKes = Number((inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+        inf.totalClientDepositsKes = Number(
+          (inf.totalClientDepositsKes + totalDepositedKes).toFixed(2),
+        );
+        inf.influencerRevenueKes = Number(
+          (inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+        );
       }
       influencerMap.set(inviter.uid, inf);
     }
@@ -660,7 +683,12 @@ export async function supabaseLoadAdminRecords(): Promise<{
         b.totalJoined - a.totalJoined,
     );
 
-    return { users, payments, withdrawals, referrals, influencerStats };
+    const warning =
+      profRes.error || depRes.error
+        ? `Supabase read warning: ${profRes.error?.message || depRes.error?.message}. Run supabase/schema.sql in Supabase SQL Editor and set SUPABASE_SERVICE_ROLE_KEY on Vercel.`
+        : null;
+
+    return { users, payments, withdrawals, referrals, influencerStats, warning };
   } catch {
     return null;
   }
@@ -676,6 +704,36 @@ export async function supabaseAdminUpdateWithdrawal(
     p_status: status,
   });
   return !error;
+}
+
+export async function supabaseAdminUpdateUser(params: {
+  uid: string;
+  status?: string;
+  kycStatus?: string;
+  role?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const { error } = await supabase.rpc('admin_update_user', {
+    p_user_id: params.uid,
+    p_status: params.status ?? null,
+    p_kyc_status: params.kycStatus ?? null,
+    p_role: params.role ?? null,
+  });
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+export async function supabaseAdminReconcileDeposit(params: {
+  id: number;
+  status: 'COMPLETED' | 'FAILED';
+  receipt?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const { error } = await supabase.rpc('admin_reconcile_deposit', {
+    p_deposit_id: params.id,
+    p_status: params.status,
+    p_receipt: params.receipt ?? null,
+  });
+  return error ? { ok: false, error: error.message } : { ok: true };
 }
 
 export async function supabaseSyncGameBalance(params: {

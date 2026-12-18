@@ -117,6 +117,10 @@ export interface ComplianceConfig {
 
 export interface PaymentTx {
   id: number;
+  userId?: number | string;
+  userUid?: string;
+  userName?: string;
+  userEmail?: string;
   idempotencyKey: string;
   provider: string;
   environment: 'SANDBOX' | 'PRODUCTION';
@@ -135,6 +139,10 @@ export interface PaymentTx {
 
 export interface WithdrawalRecord {
   id: number;
+  userId?: number | string;
+  userUid?: string;
+  userName?: string;
+  userEmail?: string;
   referenceCode: string;
   phone: string;
   grossAmountKes: number;

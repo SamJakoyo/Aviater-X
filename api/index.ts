@@ -50,6 +50,13 @@ const isSupabaseEnabled = Boolean(
   SUPABASE_URL.startsWith('https://') && (SUPABASE_SERVICE_KEY.length >= 20 || SUPABASE_ANON_KEY.length >= 20),
 );
 
+function createSupabaseAdminClient(): SupabaseClient | null {
+  if (!isSupabaseEnabled || !SUPABASE_SERVICE_KEY) return null;
+  return createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
 function createSupabaseForRequest(accessToken?: string): SupabaseClient | null {
   if (!isSupabaseEnabled) return null;
   if (SUPABASE_SERVICE_KEY && !accessToken) {
@@ -64,6 +71,40 @@ function createSupabaseForRequest(accessToken?: string): SupabaseClient | null {
       ? { headers: { Authorization: `Bearer ${accessToken}` } }
       : undefined,
   });
+}
+
+async function ensureSupabaseProfileExists(
+  sbAdmin: SupabaseClient,
+  params: {
+    uid: string;
+    email: string;
+    displayName?: string | null;
+    phone?: string | null;
+    referredByCode?: string | null;
+  },
+): Promise<void> {
+  if (!params.uid || !params.email) return;
+  const email = params.email.trim().toLowerCase();
+  const suffix = params.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+  const referralCode = `AVX-${suffix}`;
+  const cleanRef = (params.referredByCode || '').trim().toUpperCase();
+  const referredByCode =
+    /^[A-Z0-9-]{4,24}$/.test(cleanRef) && cleanRef !== referralCode ? cleanRef : null;
+  await sbAdmin
+    .from('profiles')
+    .upsert(
+      {
+        id: params.uid,
+        email,
+        display_name: (params.displayName || '').trim() || email.split('@')[0] || 'Pilot',
+        phone: params.phone?.trim() || null,
+        role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+        referral_code: referralCode,
+        ...(referredByCode ? { referred_by_code: referredByCode } : {}),
+      },
+      { onConflict: 'id', ignoreDuplicates: true },
+    )
+    .then(() => undefined, () => undefined);
 }
 
 function loadFirebaseWebApiKey(): string | null {
@@ -720,16 +761,23 @@ app.post('/api/auth/register', async (req, res) => {
           password,
         });
         if (!loginErr && loginData.user && loginData.session) {
+          await ensureSupabaseProfileExists(sb, {
+            uid: loginData.user.id,
+            email,
+            displayName: displayName || undefined,
+            phone,
+            referredByCode: validReferralCode,
+          });
           if (validReferralCode) {
             const { data: inviter } = await sb
               .from('profiles')
               .select('id, referral_code')
-              .eq('referral_code', validReferralCode)
+              .ilike('referral_code', validReferralCode)
               .maybeSingle();
             if (inviter && String(inviter.id) !== loginData.user.id) {
               await sb
                 .from('profiles')
-                .update({ referred_by_code: validReferralCode })
+                .update({ referred_by_code: String(inviter.referral_code).toUpperCase() })
                 .eq('id', loginData.user.id)
                 .is('referred_by_code', null);
             }
@@ -896,11 +944,41 @@ app.post('/api/auth/login', async (req, res) => {
         res.status(401).json({ error: error?.message || 'Invalid email or password.' });
         return;
       }
+      const sbAdmin = createSupabaseAdminClient();
+      if (sbAdmin) {
+        const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+        await ensureSupabaseProfileExists(sbAdmin, {
+          uid: data.user.id,
+          email,
+          displayName: typeof meta.display_name === 'string' ? meta.display_name : undefined,
+          phone: typeof meta.phone === 'string' ? meta.phone : null,
+          referredByCode: typeof meta.referred_by_code === 'string' ? meta.referred_by_code : null,
+        });
+      }
       const user = buildDefaultUserProfile({
         uid: data.user.id,
         email,
         source: 'supabase',
       });
+      const profReader = sbAdmin || createSupabaseForRequest(data.session.access_token);
+      if (profReader) {
+        const { data: prof } = await profReader
+          .from('profiles')
+          .select('*')
+          .eq('id', data.user.id)
+          .maybeSingle();
+        if (prof) {
+          user.displayName = String(prof.display_name || user.displayName);
+          user.phone = (prof.phone as string | null) ?? user.phone;
+          user.role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(prof.role || user.role);
+          user.status = String(prof.status || 'ACTIVE');
+          user.kycStatus = String(prof.kyc_status || 'UNVERIFIED');
+          user.referralCode = String(prof.referral_code || user.referralCode);
+          user.referredByCode = (prof.referred_by_code as string | null) ?? null;
+          user.demoBalance = Number(prof.demo_balance ?? user.demoBalance);
+          user.sandboxCashBalance = Number(prof.real_balance ?? user.sandboxCashBalance);
+        }
+      }
       const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
       setSessionCookie(res, sessionTok);
       res.json({ token: data.session.access_token, user });
@@ -1832,52 +1910,97 @@ async function creditSupabaseDepositIdempotent(params: {
   }
 
   // Prefer service role for webhook & idempotent PENDING -> COMPLETED transitions
-  if (SUPABASE_SERVICE_KEY) {
-    const sbAdmin = createSupabaseForRequest();
-    if (sbAdmin) {
-      const { data: existing } = await sbAdmin
+  const sbAdmin = createSupabaseAdminClient();
+  if (sbAdmin) {
+    const { data: existing } = await sbAdmin
+      .from('mpesa_deposits')
+      .select('id, status, mpesa_receipt, amount_kes, user_id')
+      .eq('checkout_request_id', params.checkoutRequestId)
+      .maybeSingle();
+
+    if (existing) {
+      if (existing.status === 'COMPLETED') {
+        return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
+      }
+      const { data: updatedRows } = await sbAdmin
         .from('mpesa_deposits')
-        .select('id, status, mpesa_receipt, amount_kes, user_id')
-        .eq('checkout_request_id', params.checkoutRequestId)
-        .maybeSingle();
+        .update({
+          status: 'COMPLETED',
+          mpesa_receipt: fallbackReceipt,
+          result_desc: 'The service request is processed successfully.',
+        })
+        .eq('id', existing.id)
+        .eq('status', 'PENDING')
+        .select('id');
 
-      if (existing) {
-        if (existing.status === 'COMPLETED') {
-          return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
-        }
-        const { data: updatedRows } = await sbAdmin
-          .from('mpesa_deposits')
-          .update({
-            status: 'COMPLETED',
-            mpesa_receipt: fallbackReceipt,
-            result_desc: 'The service request is processed successfully.',
-          })
-          .eq('id', existing.id)
-          .eq('status', 'PENDING')
-          .select('id');
+      if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('real_balance')
+          .eq('id', existing.user_id)
+          .maybeSingle();
+        const newBal = Number((Number(prof?.real_balance ?? 0) + Number(existing.amount_kes)).toFixed(2));
+        await sbAdmin
+          .from('profiles')
+          .update({ real_balance: newBal, phone: params.phone, updated_at: new Date().toISOString() })
+          .eq('id', existing.user_id);
+        return { receipt: fallbackReceipt, balanceAfter: newBal };
+      }
+      return { receipt: fallbackReceipt };
+    }
 
-        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
-          const { data: prof } = await sbAdmin
-            .from('profiles')
-            .select('real_balance')
-            .eq('id', existing.user_id)
-            .maybeSingle();
-          const newBal = Number((Number(prof?.real_balance ?? 0) + Number(existing.amount_kes)).toFixed(2));
-          await sbAdmin
-            .from('profiles')
-            .update({ real_balance: newBal, phone: params.phone, updated_at: new Date().toISOString() })
-            .eq('id', existing.user_id);
-          return { receipt: fallbackReceipt, balanceAfter: newBal };
-        }
-        return { receipt: fallbackReceipt };
+    // If no PENDING row existed yet (e.g. direct completion), ensure profile exists and record COMPLETED deposit once
+    if (params.uid && params.amountKes > 0) {
+      const { data: insertedRows, error: insErr } = await sbAdmin
+        .from('mpesa_deposits')
+        .insert({
+          user_id: params.uid,
+          idempotency_key: params.idempotencyKey || `DEP-${params.checkoutRequestId}`,
+          phone: params.phone,
+          amount_kes: params.amountKes,
+          checkout_request_id: params.checkoutRequestId,
+          merchant_request_id: `MR_${Date.now()}`,
+          mpesa_receipt: fallbackReceipt,
+          status: 'COMPLETED',
+          result_desc: 'The service request is processed successfully.',
+        })
+        .select('id');
+
+      if (!insErr && Array.isArray(insertedRows) && insertedRows.length > 0) {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('real_balance')
+          .eq('id', params.uid)
+          .maybeSingle();
+        const newBal = Number((Number(prof?.real_balance ?? 0) + Number(params.amountKes)).toFixed(2));
+        await sbAdmin
+          .from('profiles')
+          .update({ real_balance: newBal, phone: params.phone, updated_at: new Date().toISOString() })
+          .eq('id', params.uid);
+        return { receipt: fallbackReceipt, balanceAfter: newBal };
       }
     }
   }
 
-  // Fallback to authenticated user's atomic Supabase RPC
+  // Fallback to authenticated user's atomic Supabase RPCs
   if (params.accessToken) {
     const sbUser = createSupabaseForRequest(params.accessToken);
     if (sbUser) {
+      const { data: byChk, error: byChkErr } = await sbUser.rpc('complete_mpesa_deposit_by_checkout', {
+        p_checkout_request_id: params.checkoutRequestId,
+        p_phone: params.phone,
+        p_amount_kes: params.amountKes,
+        p_idempotency_key: params.idempotencyKey,
+        p_mpesa_receipt: fallbackReceipt,
+      });
+      if (!byChkErr && byChk) {
+        const resObj = byChk as { receipt?: string; balanceAfter?: number };
+        return {
+          receipt: resObj.receipt || fallbackReceipt,
+          balanceAfter: typeof resObj.balanceAfter === 'number' ? resObj.balanceAfter : undefined,
+        };
+      }
+
       const { data, error } = await sbUser.rpc('record_mpesa_deposit', {
         p_phone: params.phone,
         p_amount_kes: params.amountKes,
@@ -1962,10 +2085,16 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     return;
   }
 
-  // Persist PENDING deposit in Supabase when service role is configured
-  if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
-    const sbAdmin = createSupabaseForRequest();
+  // Persist PENDING deposit in Supabase (via service role or authenticated RPC) so Admin Panel sees every STK push immediately
+  if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
+      await ensureSupabaseProfileExists(sbAdmin, {
+        uid: identity.uid,
+        email: identity.email,
+        displayName: identity.name,
+        phone: normalizedPhone,
+      });
       await sbAdmin
         .from('mpesa_deposits')
         .insert({
@@ -1979,6 +2108,20 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
           result_desc: 'STK Push sent to handset.',
         })
         .then(() => undefined, () => undefined);
+    } else if (identity.accessToken) {
+      const sbUser = createSupabaseForRequest(identity.accessToken);
+      if (sbUser) {
+        await sbUser
+          .rpc('create_pending_mpesa_deposit', {
+            p_phone: normalizedPhone,
+            p_amount_kes: amountKes,
+            p_idempotency_key: idempotencyKey,
+            p_checkout_request_id: checkoutRequestId,
+            p_merchant_request_id: merchantRequestId,
+            p_result_desc: 'STK Push sent to handset.',
+          })
+          .then(() => undefined, () => undefined);
+      }
     }
   }
 
@@ -2087,14 +2230,24 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
   }
 
   if (queryRes && queryRes.status === 'FAILED') {
-    if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
-      const sbAdmin = createSupabaseForRequest();
+    if (isSupabaseEnabled) {
+      const sbAdmin = createSupabaseAdminClient();
       if (sbAdmin) {
         await sbAdmin
           .from('mpesa_deposits')
           .update({ status: 'FAILED', result_desc: queryRes.resultDesc || 'Cancelled or failed.' })
           .eq('checkout_request_id', checkoutRequestId)
           .eq('status', 'PENDING');
+      } else if (identity.accessToken) {
+        const sbUser = createSupabaseForRequest(identity.accessToken);
+        if (sbUser) {
+          await sbUser
+            .rpc('mark_mpesa_deposit_failed', {
+              p_checkout_request_id: checkoutRequestId,
+              p_result_desc: queryRes.resultDesc || 'Cancelled or failed.',
+            })
+            .then(() => undefined, () => undefined);
+        }
       }
     }
     res.json({
@@ -2405,53 +2558,229 @@ async function requireOwnerAdmin(req: Request, res: Response): Promise<VerifiedI
   return identity;
 }
 
+// In-memory serverless admin configuration & audit trail (used when running on Vercel without Cloud SQL)
+let runtimeAiAssistantEnabled = true;
+let runtimeGameStatus: 'ACTIVE' | 'INACTIVE' = 'ACTIVE';
+let runtimeHomepageAnnouncement = 'AVIATOR X — BEYOND THE LIMITS.';
+let runtimeMobileConfig = { iosVersion: '1.4.0', androidVersion: '1.4.0' };
+const runtimePromotions: {
+  id: number;
+  code: string;
+  name: string;
+  campaignType: 'WELCOME' | 'REFERRAL' | 'SEASONAL';
+  ratePercent: number;
+  minDepositKes: number;
+  maxBonusKes: number;
+  budgetKes: number;
+  usedBudgetKes: number;
+  expiryDays: number;
+  status: 'DISABLED_PENDING_APPROVAL' | 'SANDBOX_TEST' | 'ACTIVE';
+  regulatoryApproved: boolean;
+  eligibilityRules: string;
+  createdAt: string;
+}[] = [];
+const runtimeAuditLogs: {
+  id: number;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  createdAt: string;
+}[] = [];
+
+function recordServerlessAudit(
+  actorEmail: string,
+  action: string,
+  targetType: string,
+  targetId: string | null,
+) {
+  runtimeAuditLogs.unshift({
+    id: Date.now() + Math.floor(Math.random() * 1000),
+    actorEmail,
+    actorRole: 'SUPER_ADMIN',
+    action,
+    targetType,
+    targetId,
+    createdAt: new Date().toISOString(),
+  });
+  if (runtimeAuditLogs.length > 100) runtimeAuditLogs.length = 100;
+}
+
 app.get('/api/admin/overview', async (req, res) => {
   const admin = await requireOwnerAdmin(req, res);
   if (!admin) return;
 
-  let usersList = [buildDefaultUserProfile(admin)];
+  let usersList: ApiUserProfile[] = [];
   let paymentsList: Record<string, unknown>[] = [];
   let withdrawalsList: Record<string, unknown>[] = [];
+  const depositsByUid = new Map<string, number>();
 
-  let depositsByUid = new Map<string, number>();
+  let dataSource: 'supabaseServiceRole' | 'supabaseUserJwt' | 'serverlessMemory' = 'serverlessMemory';
+  let dataWarning: string | null = null;
+  const darajaCfg = getServerlessDarajaConfig();
 
   if (isSupabaseEnabled) {
-    const sb = createSupabaseForRequest(admin.accessToken);
+    const sbAdmin = createSupabaseAdminClient();
+    const sb = sbAdmin || createSupabaseForRequest(admin.accessToken);
+    dataSource = sbAdmin ? 'supabaseServiceRole' : 'supabaseUserJwt';
+
     if (sb) {
+      // 1. If service-role key is available, also list auth.users and backfill any missing public.profiles rows
+      const authUsersById = new Map<
+        string,
+        {
+          id: string;
+          email: string;
+          displayName: string;
+          phone: string | null;
+          referredByCode: string | null;
+          createdAt: string;
+        }
+      >();
+
+      if (sbAdmin) {
+        try {
+          const { data: authList } = await sbAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+          if (authList?.users && Array.isArray(authList.users)) {
+            for (const au of authList.users) {
+              const email = String(au.email || '').trim().toLowerCase();
+              if (!email) continue;
+              const meta = (au.user_metadata || {}) as Record<string, unknown>;
+              const displayName =
+                (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+                (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+                email.split('@')[0] ||
+                'Pilot';
+              const phone =
+                (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
+              const rawRef =
+                typeof meta.referred_by_code === 'string'
+                  ? meta.referred_by_code.trim().toUpperCase()
+                  : '';
+              const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
+              authUsersById.set(au.id, {
+                id: au.id,
+                email,
+                displayName,
+                phone,
+                referredByCode,
+                createdAt: au.created_at || new Date().toISOString(),
+              });
+            }
+          }
+        } catch {
+          // Proceed with public.profiles query
+        }
+      }
+
       const [profRes, depRes, wdRes] = await Promise.all([
-        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
+        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(1000),
         sb.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
         sb
           .from('withdrawal_requests')
-          .select('id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
+          .select(
+            'id, user_id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at',
+          )
           .order('created_at', { ascending: false })
-          .limit(60),
+          .limit(200),
       ]);
 
-      if (!profRes.error && Array.isArray(profRes.data) && profRes.data.length > 0) {
-        usersList = profRes.data.map((row) => ({
-          id: stableNumericId(String(row.id)),
-          uid: String(row.id),
-          email: String(row.email || '').toLowerCase(),
-          displayName: String(row.display_name || 'Pilot'),
-          phone: (row.phone as string | null) ?? null,
+      const profileRows = !profRes.error && Array.isArray(profRes.data) ? profRes.data : [];
+      const seenProfileUids = new Set<string>();
+
+      for (const row of profileRows) {
+        const uid = String(row.id);
+        seenProfileUids.add(uid);
+        const authMeta = authUsersById.get(uid);
+        const email = String(row.email || authMeta?.email || '').toLowerCase();
+        const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+        const referralCode = String(row.referral_code || `AVX-${suffix}`).toUpperCase();
+        const referredByCode =
+          ((row.referred_by_code as string | null) ?? authMeta?.referredByCode ?? null)?.toUpperCase() ||
+          null;
+
+        usersList.push({
+          id: stableNumericId(uid),
+          uid,
+          email,
+          displayName: String(row.display_name || authMeta?.displayName || email.split('@')[0] || 'Pilot'),
+          phone: (row.phone as string | null) ?? authMeta?.phone ?? null,
           avatarUrl: (row.avatar_url as string | null) ?? null,
-          role: String(row.email || '').toLowerCase() === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+          role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
           status: String(row.status || 'ACTIVE'),
-          ageVerified: Boolean(row.age_verified),
+          ageVerified: Boolean(row.age_verified ?? true),
           dateOfBirth: null,
           kycStatus: String(row.kyc_status || 'UNVERIFIED'),
           jurisdiction: String(row.jurisdiction || 'KE'),
-          referralCode: String(row.referral_code || 'AVX-000000'),
-          referredByCode: (row.referred_by_code as string | null) ?? null,
+          referralCode,
+          referredByCode: referredByCode === referralCode ? null : referredByCode,
           demoBalance: Number(row.demo_balance ?? 10000),
           sandboxCashBalance: Number(row.real_balance ?? 0),
           promoCreditBalance: Number(row.promo_credit_balance ?? 0),
           expiredPromoBalance: Number(row.expired_promo_balance ?? 0),
           preferences: {},
-          createdAt: String(row.created_at || new Date().toISOString()),
-        }));
+          createdAt: String(row.created_at || authMeta?.createdAt || new Date().toISOString()),
+        });
       }
+
+      // Auto-sync any auth.users not yet present in public.profiles so every registered user shows up
+      if (sbAdmin && authUsersById.size > 0) {
+        const missingToUpsert: Record<string, unknown>[] = [];
+        for (const [uid, au] of authUsersById.entries()) {
+          if (seenProfileUids.has(uid)) continue;
+          const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+          const referralCode = `AVX-${suffix}`;
+          const validRef =
+            au.referredByCode && au.referredByCode !== referralCode ? au.referredByCode : null;
+
+          usersList.push({
+            id: stableNumericId(uid),
+            uid,
+            email: au.email,
+            displayName: au.displayName,
+            phone: au.phone,
+            avatarUrl: null,
+            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+            status: 'ACTIVE',
+            ageVerified: true,
+            dateOfBirth: null,
+            kycStatus: 'UNVERIFIED',
+            jurisdiction: 'KE',
+            referralCode,
+            referredByCode: validRef,
+            demoBalance: 10000,
+            sandboxCashBalance: 0,
+            promoCreditBalance: 0,
+            expiredPromoBalance: 0,
+            preferences: {},
+            createdAt: au.createdAt,
+          });
+
+          missingToUpsert.push({
+            id: uid,
+            email: au.email,
+            display_name: au.displayName,
+            phone: au.phone,
+            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+            referral_code: referralCode,
+            referred_by_code: validRef,
+          });
+        }
+
+        if (missingToUpsert.length > 0) {
+          await sbAdmin
+            .from('profiles')
+            .upsert(missingToUpsert, { onConflict: 'id', ignoreDuplicates: true })
+            .then(() => undefined, () => undefined);
+        }
+      }
+
+      // Sort users newest first
+      usersList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      const userByUid = new Map(usersList.map((u) => [u.uid, u]));
+
       if (!depRes.error && Array.isArray(depRes.data)) {
         for (const d of depRes.data) {
           if (String(d.status || '').toUpperCase() === 'COMPLETED' && d.user_id) {
@@ -2459,38 +2788,92 @@ app.get('/api/admin/overview', async (req, res) => {
             depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
           }
         }
-        paymentsList = depRes.data.map((d) => ({
-          id: Number(d.id),
-          idempotencyKey: d.idempotency_key,
-          provider: 'MPESA',
-          environment: 'SANDBOX',
-          phone: d.phone,
-          amountKes: Number(d.amount_kes),
-          currency: 'KES',
-          checkoutRequestId: d.checkout_request_id,
-          merchantRequestId: d.merchant_request_id,
-          mpesaReceipt: d.mpesa_receipt,
-          resultCode: d.status === 'COMPLETED' ? 0 : null,
-          resultDesc: d.result_desc,
-          status: d.status || 'COMPLETED',
-          accountCreditType: 'SANDBOX_CASH',
-          createdAt: d.created_at,
-        }));
+        paymentsList = depRes.data.map((d) => {
+          const uid = d.user_id ? String(d.user_id) : '';
+          const owner = uid ? userByUid.get(uid) : undefined;
+          return {
+            id: Number(d.id),
+            userUid: uid || undefined,
+            userName: owner?.displayName || undefined,
+            userEmail: owner?.email || undefined,
+            idempotencyKey: d.idempotency_key,
+            provider: 'MPESA',
+            environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+            phone: d.phone,
+            amountKes: Number(d.amount_kes),
+            currency: 'KES',
+            checkoutRequestId: d.checkout_request_id,
+            merchantRequestId: d.merchant_request_id,
+            mpesaReceipt: d.mpesa_receipt,
+            resultCode: d.status === 'COMPLETED' ? 0 : null,
+            resultDesc: d.result_desc,
+            status: d.status || 'COMPLETED',
+            accountCreditType: 'SANDBOX_CASH',
+            createdAt: d.created_at,
+          };
+        });
       }
+
       if (!wdRes.error && Array.isArray(wdRes.data)) {
-        withdrawalsList = wdRes.data.map((w) => ({
-          id: Number(w.id),
-          referenceCode: w.reference_code,
-          phone: w.phone,
-          grossAmountKes: Number(w.gross_amount_kes),
-          taxAmountKes: Number(w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2))),
-          netPayoutKes: Number(w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2))),
-          processingWindow: w.processing_window || '3-5 hours',
-          status: w.status || 'PROCESSING',
-          createdAt: w.created_at,
-        }));
+        withdrawalsList = wdRes.data.map((w) => {
+          const uid = w.user_id ? String(w.user_id) : '';
+          const owner = uid ? userByUid.get(uid) : undefined;
+          return {
+            id: Number(w.id),
+            userUid: uid || undefined,
+            userName: owner?.displayName || undefined,
+            userEmail: owner?.email || undefined,
+            referenceCode: w.reference_code,
+            phone: w.phone,
+            grossAmountKes: Number(w.gross_amount_kes),
+            taxAmountKes: Number(
+              w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2)),
+            ),
+            netPayoutKes: Number(
+              w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2)),
+            ),
+            processingWindow: w.processing_window || '3-5 hours',
+            status: w.status || 'PROCESSING',
+            createdAt: w.created_at,
+          };
+        });
+      }
+
+      if (!sbAdmin) {
+        if (profRes.error || depRes.error) {
+          dataWarning = `Supabase query restricted (${profRes.error?.message || depRes.error?.message}). Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables and run supabase/schema.sql in Supabase SQL Editor so all registered users, deposits, and influencers load automatically.`;
+        } else if (usersList.length <= 1) {
+          dataWarning =
+            'Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (and re-run supabase/schema.sql in Supabase SQL Editor) to sync all Auth users, M-PESA deposits, and influencer totals directly without RLS restrictions.';
+        }
       }
     }
+  } else {
+    dataWarning =
+      'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured on this server yet.';
+  }
+
+  // Merge any accounts registered in serverless memory so no registered user is ever hidden
+  const existingEmails = new Set(usersList.map((u) => u.email.toLowerCase()));
+  for (const rec of serverlessAccounts.values()) {
+    if (existingEmails.has(rec.email.toLowerCase())) continue;
+    existingEmails.add(rec.email.toLowerCase());
+    usersList.push({
+      ...buildDefaultUserProfile({
+        uid: rec.uid,
+        email: rec.email,
+        name: rec.displayName,
+        source: 'session',
+      }),
+      phone: rec.phone,
+      demoBalance: typeof rec.demoBalance === 'number' ? rec.demoBalance : 10000,
+      sandboxCashBalance: typeof rec.realBalance === 'number' ? rec.realBalance : 0,
+      createdAt: rec.createdAt,
+    });
+  }
+
+  if (usersList.length === 0) {
+    usersList = [buildDefaultUserProfile(admin)];
   }
 
   // Build Influencer / Referral Deposit & 35% Revenue Attribution across all profiles
@@ -2564,7 +2947,9 @@ app.get('/api/admin/overview', async (req, res) => {
     if (hasDeposited) {
       inf.depositedClientsCount += 1;
       inf.totalClientDepositsKes = Number((inf.totalClientDepositsKes + totalDepositedKes).toFixed(2));
-      inf.influencerRevenueKes = Number((inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+      inf.influencerRevenueKes = Number(
+        (inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+      );
     }
     influencerMap.set(inviter.uid, inf);
   }
@@ -2577,26 +2962,51 @@ app.get('/api/admin/overview', async (req, res) => {
   );
   const totalDepositedReferrals = adminReferrals.filter((r) => r.hasDeposited).length;
   const totalReferredDepositsKes = Number(
-    adminReferrals.filter((r) => r.hasDeposited).reduce((sum, r) => sum + r.totalDepositedKes, 0).toFixed(2),
+    adminReferrals
+      .filter((r) => r.hasDeposited)
+      .reduce((sum, r) => sum + r.totalDepositedKes, 0)
+      .toFixed(2),
   );
-  const totalInfluencerRevenueKes = Number((totalReferredDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+  const totalInfluencerRevenueKes = Number(
+    (totalReferredDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+  );
 
   const completedPayments = paymentsList.filter((p) => p.status === 'COMPLETED');
+  const pendingPayments = paymentsList.filter((p) => p.status === 'PENDING');
   const failedPayments = paymentsList.filter((p) => p.status === 'FAILED');
   const totalDeposited = completedPayments.reduce((sum, p) => sum + Number(p.amountKes || 0), 0);
   const currentRound = getCurrentRoundNumber();
   const crashes = getRecentDeterministicCrashes(20);
 
+  const auditLogsPayload =
+    runtimeAuditLogs.length > 0
+      ? runtimeAuditLogs
+      : [
+          {
+            id: 1,
+            actorEmail: admin.email,
+            actorRole: 'SUPER_ADMIN',
+            action: 'ADMIN_CONTROL_CENTER_ACCESSED',
+            targetType: 'vercel_api',
+            targetId: dataSource,
+            createdAt: new Date().toISOString(),
+          },
+        ];
+
   res.json({
     admin: { id: stableNumericId(admin.uid), email: admin.email, role: 'SUPER_ADMIN' },
+    dataSource,
+    dataWarning,
+    mpesaEnv: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
     kpis: {
       totalUsers: usersList.length,
       activeUsers: usersList.filter((u) => u.status === 'ACTIVE').length,
       totalGames: 1,
-      activeGames: 1,
+      activeGames: runtimeGameStatus === 'ACTIVE' ? 1 : 0,
       totalBets: 0,
       totalPayments: paymentsList.length,
       completedPayments: completedPayments.length,
+      pendingPayments: pendingPayments.length,
       failedPayments: failedPayments.length,
       totalSandboxDeposited: totalDeposited,
       totalAiReports: 0,
@@ -2627,7 +3037,7 @@ app.get('/api/admin/overview', async (req, res) => {
         category: 'FLAGSHIP',
         tagline: 'Fly higher and cash out before takeoff ends.',
         description: 'Flagship Aviator crash game with live odd analyzer.',
-        status: 'ACTIVE',
+        status: runtimeGameStatus,
         rtpPercent: Number((100 - runtimeHedgingFactor).toFixed(1)),
         minStake: 10,
         maxStake: 50000,
@@ -2645,7 +3055,7 @@ app.get('/api/admin/overview', async (req, res) => {
     })),
     payments: paymentsList,
     withdrawals: withdrawalsList,
-    promotions: [],
+    promotions: runtimePromotions,
     referrals: adminReferrals,
     influencerStats,
     aiReports: [],
@@ -2653,10 +3063,10 @@ app.get('/api/admin/overview', async (req, res) => {
       id: 1,
       key: 'global',
       realMoneyEnabled: true,
-      mpesaProductionEnabled: false,
+      mpesaProductionEnabled: darajaCfg.isProd,
       welcomePromoEnabled: false,
       referralPromoEnabled: false,
-      aiAssistantEnabled: true,
+      aiAssistantEnabled: runtimeAiAssistantEnabled,
       hedgingFactor: runtimeHedgingFactor,
       maxPayoutCapKes: runtimeMaxPayoutCapKes,
       allowedJurisdictions: ['KE'],
@@ -2665,33 +3075,194 @@ app.get('/api/admin/overview', async (req, res) => {
       updatedBy: admin.email,
       updatedAt: new Date().toISOString(),
     },
-    auditLogs: [
-      {
-        id: 1,
-        actorEmail: admin.email,
-        actorRole: 'SUPER_ADMIN',
-        action: 'ADMIN_CONTROL_CENTER_ACCESSED',
-        targetType: 'vercel_api',
-        targetId: isSupabaseEnabled ? 'supabase' : 'serverless',
-        createdAt: new Date().toISOString(),
-      },
-    ],
+    auditLogs: auditLogsPayload,
     supportTickets: [],
     siteContent: [
       {
         id: 1,
         key: 'homepage_banner',
         title: 'Homepage Banner',
-        content: { announcement: 'AVIATOR X — BEYOND THE LIMITS.' },
+        content: { announcement: runtimeHomepageAnnouncement },
       },
       {
         id: 2,
         key: 'mobile_app_config',
         title: 'Mobile Config',
-        content: { iosVersion: '1.4.0', androidVersion: '1.4.0' },
+        content: runtimeMobileConfig,
       },
     ],
   });
+});
+
+app.patch('/api/admin/users/:id', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+
+  const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+  const targetEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const { status, kycStatus, role } = req.body as {
+    status?: string;
+    kycStatus?: string;
+    role?: string;
+  };
+
+  const allowedStatuses = new Set(['ACTIVE', 'SUSPENDED', 'SELF_EXCLUDED']);
+  const allowedKyc = new Set(['UNVERIFIED', 'PENDING', 'VERIFIED']);
+  const allowedRoles = new Set([
+    'USER',
+    'SUPER_ADMIN',
+    'FINANCE_ADMIN',
+    'GAME_ADMIN',
+    'SUPPORT_ADMIN',
+    'MARKETING_ADMIN',
+    'ANALYTICS_ADMIN',
+  ]);
+
+  const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (status && allowedStatuses.has(status)) updates.status = status;
+  if (kycStatus && allowedKyc.has(kycStatus)) updates.kyc_status = kycStatus;
+  if (role && allowedRoles.has(role)) updates.role = role;
+
+  if (Object.keys(updates).length <= 1) {
+    res.status(400).json({ error: 'No valid user updates provided.' });
+    return;
+  }
+
+  if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
+    if (sbAdmin) {
+      let query = sbAdmin.from('profiles').update(updates);
+      if (targetUid) {
+        query = query.eq('id', targetUid);
+      } else if (targetEmail) {
+        query = query.eq('email', targetEmail);
+      } else {
+        res.status(400).json({ error: 'User UID or email is required.' });
+        return;
+      }
+      const { data, error } = await query.select('*').maybeSingle();
+      if (error || !data) {
+        res.status(400).json({ error: error?.message || 'User not found in database.' });
+        return;
+      }
+      recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'profiles', String(data.id));
+      res.json({ ok: true, user: data });
+      return;
+    }
+
+    const sbUser = createSupabaseForRequest(admin.accessToken);
+    if (sbUser && targetUid) {
+      const { data, error } = await sbUser.rpc('admin_update_user', {
+        p_user_id: targetUid,
+        p_status: updates.status ?? null,
+        p_kyc_status: updates.kyc_status ?? null,
+        p_role: updates.role ?? null,
+      });
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'profiles', targetUid);
+      res.json({ ok: true, user: data });
+      return;
+    }
+  }
+
+  recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'users', targetUid || req.params.id);
+  res.json({ ok: true });
+});
+
+app.patch('/api/admin/payments/:id', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || '').toUpperCase();
+  const receipt = typeof req.body?.mpesaReceipt === 'string' ? req.body.mpesaReceipt.trim().slice(0, 32) : '';
+
+  if (!Number.isFinite(id) || (status !== 'COMPLETED' && status !== 'FAILED')) {
+    res.status(400).json({ error: 'Status must be COMPLETED or FAILED.' });
+    return;
+  }
+
+  if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
+    if (sbAdmin) {
+      const { data: existing, error: fetchErr } = await sbAdmin
+        .from('mpesa_deposits')
+        .select('id, user_id, amount_kes, status, mpesa_receipt')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (fetchErr || !existing) {
+        res.status(404).json({ error: 'Deposit record not found.' });
+        return;
+      }
+      if (existing.status !== 'PENDING') {
+        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+        return;
+      }
+
+      const finalReceipt =
+        status === 'COMPLETED'
+          ? receipt || existing.mpesa_receipt || `ADM${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+          : existing.mpesa_receipt;
+
+      const { data: updatedRows, error: updErr } = await sbAdmin
+        .from('mpesa_deposits')
+        .update({
+          status,
+          mpesa_receipt: finalReceipt,
+          result_desc:
+            status === 'COMPLETED'
+              ? 'Verified and credited by administrator.'
+              : 'Marked failed by administrator.',
+        })
+        .eq('id', id)
+        .eq('status', 'PENDING')
+        .select('id');
+
+      if (updErr || !updatedRows || updatedRows.length === 0) {
+        res.status(400).json({ error: updErr?.message || 'Deposit already processed.' });
+        return;
+      }
+
+      if (status === 'COMPLETED') {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('real_balance')
+          .eq('id', existing.user_id)
+          .maybeSingle();
+        const nextBal = Number((Number(prof?.real_balance ?? 0) + Number(existing.amount_kes)).toFixed(2));
+        await sbAdmin
+          .from('profiles')
+          .update({ real_balance: nextBal, updated_at: new Date().toISOString() })
+          .eq('id', existing.user_id);
+      }
+
+      recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'mpesa_deposits', String(id));
+      res.json({ ok: true, id, status, mpesaReceipt: finalReceipt });
+      return;
+    }
+
+    const sbUser = createSupabaseForRequest(admin.accessToken);
+    if (sbUser) {
+      const { data, error } = await sbUser.rpc('admin_reconcile_deposit', {
+        p_deposit_id: id,
+        p_status: status,
+        p_receipt: receipt || null,
+      });
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'mpesa_deposits', String(id));
+      res.json({ ok: true, id, status, data });
+      return;
+    }
+  }
+
+  res.status(503).json({ error: 'Database connection required to reconcile deposits.' });
 });
 
 app.patch('/api/admin/aviator/hedging', async (req, res) => {
@@ -2705,6 +3276,7 @@ app.patch('/api/admin/aviator/hedging', async (req, res) => {
   if (Number.isFinite(cap)) {
     runtimeMaxPayoutCapKes = Math.min(10000000, Math.max(10000, Math.round(cap)));
   }
+  recordServerlessAudit(admin.email, 'ADMIN_AVIATOR_HEDGING_UPDATED', 'aviator_engine', 'aviator-x');
   res.json({
     hedging: {
       hedgingFactor: runtimeHedgingFactor,
@@ -2712,6 +3284,78 @@ app.patch('/api/admin/aviator/hedging', async (req, res) => {
       maxPayoutCapKes: runtimeMaxPayoutCapKes,
     },
   });
+});
+
+app.patch('/api/admin/games/:id', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+  const status = String(req.body?.status || '').toUpperCase();
+  if (status === 'ACTIVE' || status === 'INACTIVE') {
+    runtimeGameStatus = status;
+  }
+  recordServerlessAudit(admin.email, 'ADMIN_GAME_UPDATED', 'games', String(req.params.id));
+  res.json({ ok: true, status: runtimeGameStatus });
+});
+
+app.post('/api/admin/promotions', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+  const code = String(req.body?.code || `PROMO${Date.now().toString().slice(-4)}`)
+    .trim()
+    .toUpperCase()
+    .slice(0, 24);
+  const name = String(req.body?.name || 'New Promotional Campaign').trim().slice(0, 100);
+  const ratePercent = Math.max(0, Math.min(200, Number(req.body?.ratePercent || 50)));
+  const created = {
+    id: Date.now(),
+    code,
+    name,
+    campaignType: 'SEASONAL' as const,
+    ratePercent,
+    minDepositKes: 100,
+    maxBonusKes: 5000,
+    budgetKes: 250000,
+    usedBudgetKes: 0,
+    expiryDays: 14,
+    status: 'DISABLED_PENDING_APPROVAL' as const,
+    regulatoryApproved: false,
+    eligibilityRules: 'Pending regulatory approval.',
+    createdAt: new Date().toISOString(),
+  };
+  runtimePromotions.unshift(created);
+  recordServerlessAudit(admin.email, 'ADMIN_PROMO_CREATED', 'promotions', code);
+  res.status(201).json({ promotion: created });
+});
+
+app.patch('/api/admin/compliance', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+  if (typeof req.body?.aiAssistantEnabled === 'boolean') {
+    runtimeAiAssistantEnabled = req.body.aiAssistantEnabled;
+  }
+  recordServerlessAudit(admin.email, 'ADMIN_COMPLIANCE_UPDATED', 'compliance', 'global');
+  res.json({ ok: true, aiAssistantEnabled: runtimeAiAssistantEnabled });
+});
+
+app.patch('/api/admin/content/:key', async (req, res) => {
+  const admin = await requireOwnerAdmin(req, res);
+  if (!admin) return;
+  const key = String(req.params.key || '').trim();
+  const content = req.body?.content as Record<string, unknown> | undefined;
+  if (!content || typeof content !== 'object') {
+    res.status(400).json({ error: 'Content payload required.' });
+    return;
+  }
+  if (key === 'homepage_banner' && typeof content.announcement === 'string') {
+    runtimeHomepageAnnouncement = content.announcement.trim().slice(0, 300);
+  } else if (key === 'mobile_app_config') {
+    runtimeMobileConfig = {
+      iosVersion: String(content.iosVersion || runtimeMobileConfig.iosVersion).slice(0, 24),
+      androidVersion: String(content.androidVersion || runtimeMobileConfig.androidVersion).slice(0, 24),
+    };
+  }
+  recordServerlessAudit(admin.email, 'ADMIN_CONTENT_UPDATED', 'site_content', key);
+  res.json({ ok: true, key, content });
 });
 
 app.patch('/api/admin/withdrawals/:id', async (req, res) => {
@@ -2724,6 +3368,50 @@ app.patch('/api/admin/withdrawals/:id', async (req, res) => {
     return;
   }
   if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
+    if (sbAdmin) {
+      const { data: existing } = await sbAdmin
+        .from('withdrawal_requests')
+        .select('id, user_id, gross_amount_kes, status')
+        .eq('id', id)
+        .maybeSingle();
+      if (!existing) {
+        res.status(404).json({ error: 'Withdrawal request not found.' });
+        return;
+      }
+      if (existing.status !== 'PROCESSING') {
+        res.status(400).json({ error: `Withdrawal is already ${existing.status}.` });
+        return;
+      }
+      const { data: updatedRows, error: updErr } = await sbAdmin
+        .from('withdrawal_requests')
+        .update({ status, updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .eq('status', 'PROCESSING')
+        .select('id');
+      if (updErr || !updatedRows || updatedRows.length === 0) {
+        res.status(400).json({ error: updErr?.message || 'Withdrawal already processed.' });
+        return;
+      }
+      if (status === 'REJECTED') {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('real_balance')
+          .eq('id', existing.user_id)
+          .maybeSingle();
+        const refundedBal = Number(
+          (Number(prof?.real_balance ?? 0) + Number(existing.gross_amount_kes)).toFixed(2),
+        );
+        await sbAdmin
+          .from('profiles')
+          .update({ real_balance: refundedBal, updated_at: new Date().toISOString() })
+          .eq('id', existing.user_id);
+      }
+      recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'withdrawal_requests', String(id));
+      res.json({ ok: true, id, status });
+      return;
+    }
+
     const sb = createSupabaseForRequest(admin.accessToken);
     if (sb) {
       const { error } = await sb.rpc('admin_update_withdrawal', { p_id: id, p_status: status });
@@ -2731,10 +3419,12 @@ app.patch('/api/admin/withdrawals/:id', async (req, res) => {
         res.status(400).json({ error: error.message });
         return;
       }
+      recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'withdrawal_requests', String(id));
       res.json({ ok: true, id, status });
       return;
     }
   }
+  recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'withdrawal_requests', String(id));
   res.json({ ok: true, id, status });
 });
 
