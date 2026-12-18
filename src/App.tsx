@@ -1,6 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, authFetch, getSessionToken, logOut } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  getFallbackPayments,
+  getFallbackSessionUser,
+  getFallbackWithdrawals,
+  getSessionToken,
+  isStaticHost404,
+  logOut,
+  parseJsonSafe,
+} from './lib/firebase.ts';
+import {
+  isSupabaseConfigured,
+  onSupabaseAuthChange,
+  supabaseLoadSessionData,
+} from './lib/supabase.ts';
 import Navbar from './components/Navbar.tsx';
 import LandingPage from './components/LandingPage.tsx';
 import DashboardView from './components/DashboardView.tsx';
@@ -106,6 +121,25 @@ export default function App() {
   }, []);
 
   const refreshUserAccount = useCallback(async () => {
+    if (isSupabaseConfigured) {
+      try {
+        const sb = await supabaseLoadSessionData();
+        if (!sb) {
+          setUser(null);
+          setPayments([]);
+          setWithdrawals([]);
+          return;
+        }
+        setUser(sb.user);
+        setPayments(sb.payments);
+        setWithdrawals(sb.withdrawals);
+        return;
+      } catch (err) {
+        console.error('Failed syncing Supabase profile:', err);
+        return;
+      }
+    }
+
     try {
       const res = await authFetch('/api/me');
       if (res.status === 401) {
@@ -120,8 +154,27 @@ export default function App() {
         }
         return;
       }
-      if (!res.ok) return;
-      const data = await res.json();
+      const { parsed: data, rawText } = await parseJsonSafe<{
+        user?: UserProfile;
+        bets?: GameBetRecord[];
+        payments?: PaymentTx[];
+        withdrawals?: WithdrawalRecord[];
+        ledger?: LedgerEntry[];
+        notifications?: NotificationItem[];
+        referrals?: typeof referralsList;
+      }>(res);
+
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+        const fallbackUser = getFallbackSessionUser();
+        if (fallbackUser) {
+          setUser(fallbackUser);
+          setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
+          setPayments(getFallbackPayments(fallbackUser.email));
+        }
+        return;
+      }
+
+      if (!res.ok || !data?.user) return;
       setUser(data.user);
       setBets(data.bets || []);
       setPayments(data.payments || []);
@@ -130,39 +183,86 @@ export default function App() {
       setNotifications(data.notifications || []);
       setReferralsList(data.referrals || []);
     } catch (err) {
-      console.error('Failed syncing /api/me:', err);
+      const fallbackUser = getFallbackSessionUser();
+      if (fallbackUser) {
+        setUser(fallbackUser);
+        setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
+        setPayments(getFallbackPayments(fallbackUser.email));
+      } else {
+        console.error('Failed syncing /api/me:', err);
+      }
     }
   }, []);
 
   const fetchBootstrap = useCallback(async () => {
+    if (isSupabaseConfigured) {
+      void refreshUserAccount();
+    }
     try {
       const res = await authFetch('/api/bootstrap');
-      if (!res.ok) return;
-      const data = await res.json();
+      const { parsed: data, rawText } = await parseJsonSafe<{
+        compliance?: ComplianceConfig;
+        promotions?: PromoCampaign[];
+        content?: { faqs?: { items?: { q: string; a: string }[] } };
+        aviator?: AviatorSnapshot;
+        user?: UserProfile;
+      }>(res);
+
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+        if (!isSupabaseConfigured) {
+          const fallbackUser = getFallbackSessionUser();
+          if (fallbackUser) {
+            setUser(fallbackUser);
+            setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
+            setPayments(getFallbackPayments(fallbackUser.email));
+          }
+        }
+        return;
+      }
+
+      if (!res.ok || !data) return;
       if (data.compliance) setCompliance(data.compliance);
       if (data.promotions) setPromotions(data.promotions);
       if (data.content?.faqs?.items) setFaqs(data.content.faqs.items);
       if (data.aviator) setAviator(data.aviator);
-      if (data.user) {
+      if (!isSupabaseConfigured && data.user) {
         setUser(data.user);
         void refreshUserAccount();
       }
     } catch (err) {
-      console.error('Bootstrap fetch failed:', err);
+      if (!isSupabaseConfigured) {
+        const fallbackUser = getFallbackSessionUser();
+        if (fallbackUser) {
+          setUser(fallbackUser);
+          setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
+          setPayments(getFallbackPayments(fallbackUser.email));
+        } else {
+          console.error('Bootstrap fetch failed:', err);
+        }
+      }
     }
   }, [refreshUserAccount]);
 
-  // Initial bootstrap + Firebase Auth subscription (never clear cookie-backed sessions when Firebase user is null)
+  // Initial bootstrap + Auth subscription (Supabase when configured, otherwise Firebase + cookie session)
   useEffect(() => {
     void fetchBootstrap();
     void fetchAnalytics();
 
-    const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser) {
+    const unsubSupabase = isSupabaseConfigured
+      ? onSupabaseAuthChange(() => {
+          void refreshUserAccount();
+        })
+      : () => {};
+
+    const unsubFirebase = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser && !isSupabaseConfigured) {
         void refreshUserAccount();
       }
     });
-    return () => unsub();
+    return () => {
+      unsubSupabase();
+      unsubFirebase();
+    };
   }, [fetchBootstrap, fetchAnalytics, refreshUserAccount]);
 
   // Real-time WebSocket client for Aviator rounds, live chat & payment updates

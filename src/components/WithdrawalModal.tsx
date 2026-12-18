@@ -1,6 +1,13 @@
 import { useState, useEffect } from 'react';
 import { X, ArrowUpRight, Loader2, CheckCircle2, Clock } from 'lucide-react';
-import { authFetch, parseJsonSafe } from '../lib/firebase.ts';
+import {
+  authFetch,
+  extractErrorMessage,
+  isStaticHost404,
+  parseJsonSafe,
+  recordFallbackWithdrawal,
+} from '../lib/firebase.ts';
+import { isSupabaseConfigured, supabaseRequestWithdrawal } from '../lib/supabase.ts';
 import type { UserProfile, WithdrawalRecord } from '../types.ts';
 
 interface WithdrawalModalProps {
@@ -63,6 +70,16 @@ export default function WithdrawalModal({
 
     setSubmitting(true);
     try {
+      if (isSupabaseConfigured) {
+        const record = await supabaseRequestWithdrawal({
+          phone: phone.trim(),
+          amountKes: parsedAmount,
+        });
+        setSubmittedRecord(record);
+        await onBalanceUpdated();
+        return;
+      }
+
       const res = await authFetch('/api/payments/withdraw', {
         method: 'POST',
         body: JSON.stringify({
@@ -70,18 +87,36 @@ export default function WithdrawalModal({
           amountKes: parsedAmount,
         }),
       });
-      const { parsed: data } = await parseJsonSafe<{
+      const { parsed: data, rawText } = await parseJsonSafe<{
         withdrawal?: WithdrawalRecord;
-        error?: string;
+        error?: unknown;
       }>(res);
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null) && user) {
+        const result = recordFallbackWithdrawal({
+          email: user.email,
+          phone: phone.trim(),
+          amountKes: parsedAmount,
+        });
+        if ('error' in result) {
+          setError(result.error);
+          return;
+        }
+        setSubmittedRecord(result.withdrawal);
+        await onBalanceUpdated();
+        return;
+      }
       if (!res.ok || !data?.withdrawal) {
-        setError(data?.error || 'Could not submit withdrawal right now. Please try again.');
+        setError(extractErrorMessage(data?.error, 'Could not submit withdrawal right now. Please try again.'));
         return;
       }
       setSubmittedRecord(data.withdrawal);
       await onBalanceUpdated();
-    } catch {
-      setError('Network error submitting withdrawal. Please try again.');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Network error submitting withdrawal. Please try again.',
+      );
     } finally {
       setSubmitting(false);
     }

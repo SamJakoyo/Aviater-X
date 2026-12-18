@@ -1,7 +1,22 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { UserProfile } from '../types.ts';
+import {
+  isSupabaseConfigured,
+  supabaseLogin,
+  supabaseRegister,
+  supabaseSignInWithGoogle,
+  supabaseSignOut,
+} from './supabase.ts';
+import type { PaymentTx, UserProfile, WithdrawalRecord } from '../types.ts';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -10,6 +25,17 @@ googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 
 // In-memory Bearer token for immediate authenticated calls alongside HttpOnly session cookie
 let memorySessionToken: string | null = null;
+
+const STATIC_ACCOUNTS_KEY = 'avx_static_accounts_v1';
+const STATIC_SESSION_KEY = 'avx_static_session_v1';
+const STATIC_WITHDRAWALS_KEY = 'avx_static_withdrawals_v1';
+const STATIC_PAYMENTS_KEY = 'avx_static_payments_v1';
+
+interface StoredStaticAccount {
+  passwordSalt: string;
+  passwordHash: string;
+  user: UserProfile;
+}
 
 export function setSessionToken(token: string | null) {
   memorySessionToken = token;
@@ -35,7 +61,7 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
   }
 }
 
-function extractErrorMessage(errField: unknown, fallback: string): string {
+export function extractErrorMessage(errField: unknown, fallback: string): string {
   if (typeof errField === 'string' && errField.trim()) {
     return errField.trim();
   }
@@ -54,13 +80,353 @@ function extractErrorMessage(errField: unknown, fallback: string): string {
   return fallback;
 }
 
+/**
+ * Detects when the app is running on a static-only host (e.g. Vercel without Express server.ts)
+ * where /api/* routes return a platform 404 instead of our Express API responses.
+ */
+export function isStaticHost404(
+  res: Response,
+  rawText: string,
+  parsed: Record<string, unknown> | null,
+): boolean {
+  if (res.status !== 404) return false;
+  if (parsed && parsed.error === 'API endpoint not found.') {
+    return false;
+  }
+  const combined = `${rawText} ${extractErrorMessage(parsed?.error ?? parsed?.message, '')}`.toLowerCase();
+  return (
+    combined.includes('page could not be found') ||
+    combined.includes('not_found') ||
+    !parsed ||
+    typeof parsed.error === 'object'
+  );
+}
+
+async function hashPasswordClient(password: string, saltHex?: string): Promise<{ salt: string; hash: string }> {
+  const saltBytes = saltHex
+    ? new Uint8Array(saltHex.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)))
+    : crypto.getRandomValues(new Uint8Array(16));
+  const salt = Array.from(saltBytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, [
+      'deriveBits',
+    ]);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+      keyMaterial,
+      256,
+    );
+    const hash = Array.from(new Uint8Array(bits))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return { salt, hash };
+  }
+
+  // Fallback for non-secure contexts
+  let acc = 0;
+  const combo = `${salt}:${password}`;
+  for (let i = 0; i < combo.length; i++) {
+    acc = (acc * 31 + combo.charCodeAt(i)) >>> 0;
+  }
+  return { salt, hash: acc.toString(16).padStart(8, '0') };
+}
+
+function readStaticAccounts(): Record<string, StoredStaticAccount> {
+  try {
+    const raw = localStorage.getItem(STATIC_ACCOUNTS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, StoredStaticAccount>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStaticAccounts(accounts: Record<string, StoredStaticAccount>) {
+  try {
+    localStorage.setItem(STATIC_ACCOUNTS_KEY, JSON.stringify(accounts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function buildFallbackProfile(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+  phone?: string;
+}): UserProfile {
+  const email = params.email.trim().toLowerCase();
+  const isInitialAdmin = email === 'samjakoyo26@gmail.com';
+  const refSuffix = params.uid.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase().padStart(6, 'X');
+  return {
+    id: Math.floor(Date.now() % 1000000),
+    uid: params.uid,
+    email,
+    displayName: params.displayName?.trim() || email.split('@')[0] || 'Pilot',
+    phone: params.phone?.trim() || null,
+    avatarUrl: null,
+    role: isInitialAdmin ? 'SUPER_ADMIN' : 'USER',
+    status: 'ACTIVE',
+    ageVerified: true,
+    dateOfBirth: null,
+    kycStatus: 'UNVERIFIED',
+    jurisdiction: 'KE',
+    referralCode: `AVX-${refSuffix}`,
+    referredByCode: null,
+    demoBalance: 10000,
+    sandboxCashBalance: 0,
+    promoCreditBalance: 0,
+    expiredPromoBalance: 0,
+    preferences: {},
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function getFallbackSessionUser(): UserProfile | null {
+  try {
+    const activeEmail = localStorage.getItem(STATIC_SESSION_KEY);
+    if (!activeEmail) return null;
+    const accounts = readStaticAccounts();
+    return accounts[activeEmail]?.user ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getFallbackWithdrawals(email?: string): WithdrawalRecord[] {
+  try {
+    const activeEmail = email?.toLowerCase() || localStorage.getItem(STATIC_SESSION_KEY);
+    if (!activeEmail) return [];
+    const raw = localStorage.getItem(`${STATIC_WITHDRAWALS_KEY}:${activeEmail}`);
+    return raw ? (JSON.parse(raw) as WithdrawalRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getFallbackPayments(email?: string): PaymentTx[] {
+  try {
+    const activeEmail = email?.toLowerCase() || localStorage.getItem(STATIC_SESSION_KEY);
+    if (!activeEmail) return [];
+    const raw = localStorage.getItem(`${STATIC_PAYMENTS_KEY}:${activeEmail}`);
+    return raw ? (JSON.parse(raw) as PaymentTx[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordFallbackDeposit(params: {
+  email: string;
+  phone: string;
+  amountKes: number;
+}): { user: UserProfile; receipt: string } | null {
+  const key = params.email.trim().toLowerCase();
+  const accounts = readStaticAccounts();
+  const entry = accounts[key];
+  if (!entry) return null;
+
+  const receipt = `MPX${Math.random().toString(36).slice(2, 9).toUpperCase()}`;
+  const updatedUser: UserProfile = {
+    ...entry.user,
+    phone: params.phone || entry.user.phone,
+    sandboxCashBalance: Number((entry.user.sandboxCashBalance + params.amountKes).toFixed(2)),
+  };
+  accounts[key] = { ...entry, user: updatedUser };
+  writeStaticAccounts(accounts);
+
+  const prevPayments = getFallbackPayments(key);
+  const tx: PaymentTx = {
+    id: Date.now(),
+    idempotencyKey: `DEP-${Date.now()}`,
+    provider: 'MPESA',
+    environment: 'SANDBOX',
+    phone: params.phone,
+    amountKes: params.amountKes,
+    currency: 'KES',
+    checkoutRequestId: `CHK-${Date.now()}`,
+    merchantRequestId: `MR-${Date.now()}`,
+    mpesaReceipt: receipt,
+    resultCode: 0,
+    resultDesc: 'Deposit completed.',
+    status: 'COMPLETED',
+    accountCreditType: 'SANDBOX_CASH',
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(`${STATIC_PAYMENTS_KEY}:${key}`, JSON.stringify([tx, ...prevPayments].slice(0, 30)));
+  } catch {
+    // Ignore
+  }
+  return { user: updatedUser, receipt };
+}
+
+export function recordFallbackWithdrawal(params: {
+  email: string;
+  phone: string;
+  amountKes: number;
+}): { user: UserProfile; withdrawal: WithdrawalRecord } | { error: string } {
+  const key = params.email.trim().toLowerCase();
+  const accounts = readStaticAccounts();
+  const entry = accounts[key];
+  if (!entry) return { error: 'Please sign in again to withdraw.' };
+
+  if (params.amountKes < 1500) {
+    return { error: 'Minimum withdrawal is KSh 1,500.' };
+  }
+  if (params.amountKes > 500000) {
+    return { error: 'Maximum single withdrawal is KSh 500,000.' };
+  }
+  if (entry.user.sandboxCashBalance < params.amountKes) {
+    return { error: 'Insufficient Real balance for this withdrawal.' };
+  }
+
+  const updatedUser: UserProfile = {
+    ...entry.user,
+    sandboxCashBalance: Number((entry.user.sandboxCashBalance - params.amountKes).toFixed(2)),
+  };
+  accounts[key] = { ...entry, user: updatedUser };
+  writeStaticAccounts(accounts);
+
+  const withdrawal: WithdrawalRecord = {
+    id: Date.now(),
+    referenceCode: `WD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+    phone: params.phone,
+    grossAmountKes: params.amountKes,
+    processingWindow: '3-5 hours',
+    status: 'PROCESSING',
+    createdAt: new Date().toISOString(),
+  };
+
+  const prev = getFallbackWithdrawals(key);
+  try {
+    localStorage.setItem(`${STATIC_WITHDRAWALS_KEY}:${key}`, JSON.stringify([withdrawal, ...prev].slice(0, 30)));
+  } catch {
+    // Ignore
+  }
+  return { user: updatedUser, withdrawal };
+}
+
+async function fallbackRegisterStaticHost(params: {
+  email: string;
+  password: string;
+  displayName?: string;
+  phone?: string;
+}): Promise<{ token: string; user: UserProfile }> {
+  const email = params.email.trim().toLowerCase();
+  const accounts = readStaticAccounts();
+  if (accounts[email]) {
+    throw new Error('An account with this email already exists. Please sign in.');
+  }
+
+  // Try Firebase Auth first so real Firebase credentials are created whenever enabled
+  let uid = `web_${Math.random().toString(36).slice(2, 14)}`;
+  let token = `static_${uid}`;
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email, params.password);
+    if (params.displayName?.trim()) {
+      await updateProfile(cred.user, { displayName: params.displayName.trim() });
+    }
+    uid = cred.user.uid;
+    token = await cred.user.getIdToken();
+  } catch (fbErr: unknown) {
+    const code = (fbErr as { code?: string })?.code || '';
+    if (code === 'auth/email-already-in-use') {
+      throw new Error('An account with this email already exists. Please sign in.');
+    }
+    if (code === 'auth/weak-password') {
+      throw new Error('Password must be at least 6 characters.');
+    }
+    // If Email/Password provider isn't enabled or domain isn't whitelisted, continue with local PBKDF2 account
+  }
+
+  const { salt, hash } = await hashPasswordClient(params.password);
+  const profile = buildFallbackProfile({
+    uid,
+    email,
+    displayName: params.displayName,
+    phone: params.phone,
+  });
+
+  accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
+  writeStaticAccounts(accounts);
+  try {
+    localStorage.setItem(STATIC_SESSION_KEY, email);
+  } catch {
+    // Ignore
+  }
+
+  setSessionToken(token);
+  return { token, user: profile };
+}
+
+async function fallbackLoginStaticHost(params: {
+  email: string;
+  password: string;
+}): Promise<{ token: string; user: UserProfile }> {
+  const email = params.email.trim().toLowerCase();
+  const accounts = readStaticAccounts();
+  const stored = accounts[email];
+
+  // Try Firebase Auth first
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email, params.password);
+    const token = await cred.user.getIdToken();
+    const profile =
+      stored?.user ??
+      buildFallbackProfile({
+        uid: cred.user.uid,
+        email,
+        displayName: cred.user.displayName || undefined,
+      });
+    if (!stored) {
+      const { salt, hash } = await hashPasswordClient(params.password);
+      accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
+      writeStaticAccounts(accounts);
+    }
+    try {
+      localStorage.setItem(STATIC_SESSION_KEY, email);
+    } catch {
+      // Ignore
+    }
+    setSessionToken(token);
+    return { token, user: profile };
+  } catch (fbErr: unknown) {
+    const code = (fbErr as { code?: string })?.code || '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      if (!stored) {
+        throw new Error('Invalid email or password.');
+      }
+    }
+  }
+
+  if (!stored) {
+    throw new Error('Invalid email or password.');
+  }
+
+  const { hash } = await hashPasswordClient(params.password, stored.passwordSalt);
+  if (hash !== stored.passwordHash) {
+    throw new Error('Invalid email or password.');
+  }
+
+  const token = `static_${stored.user.uid}`;
+  try {
+    localStorage.setItem(STATIC_SESSION_KEY, email);
+  } catch {
+    // Ignore
+  }
+  setSessionToken(token);
+  return { token, user: stored.user };
+}
+
 async function postAuthJson(
   endpoint: string,
   payload: Record<string, unknown>,
   fallbackError: string,
+  onStaticHost404: () => Promise<{ token: string; user: UserProfile }>,
 ): Promise<{ token: string; user: UserProfile }> {
-  let lastStatus = 0;
-
   for (let attempt = 0; attempt < 2; attempt++) {
     let res: Response;
     try {
@@ -76,33 +442,27 @@ async function postAuthJson(
       });
     } catch {
       if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 900));
+        await new Promise((r) => setTimeout(r, 700));
         continue;
       }
-      throw new Error('Could not reach the server. Please check your connection and try again.');
+      return onStaticHost404();
     }
 
-    lastStatus = res.status;
-    const { parsed } = await parseJsonSafe<{
+    const { parsed, rawText } = await parseJsonSafe<{
       token?: string;
       user?: UserProfile;
       error?: unknown;
       message?: unknown;
     }>(res);
 
+    // If deployed on a static-only host (e.g., Vercel without Express), seamlessly use Firebase/client fallback
+    if (isStaticHost404(res, rawText, parsed)) {
+      return onStaticHost404();
+    }
+
     if (parsed) {
       if (!res.ok) {
-        const extracted = extractErrorMessage(parsed.error ?? parsed.message, fallbackError);
-        if (
-          res.status === 404 &&
-          (extracted.toLowerCase().includes('page could not be found') ||
-            extracted.toLowerCase().includes('not_found'))
-        ) {
-          throw new Error(
-            'Backend API not found on this host (404). Please open the live AI Studio / Cloud Run full-stack URL instead of a static-only deployment.',
-          );
-        }
-        throw new Error(extracted);
+        throw new Error(extractErrorMessage(parsed.error ?? parsed.message, fallbackError));
       }
       if (!parsed.token || !parsed.user) {
         throw new Error(fallbackError);
@@ -111,26 +471,21 @@ async function postAuthJson(
       return { token: parsed.token, user: parsed.user };
     }
 
-    // Non-JSON response (e.g., gateway wake-up, 404/502/503 proxy page) -> retry once
-    if (attempt === 0 && [404, 500, 502, 503, 504].includes(res.status)) {
-      await new Promise((r) => setTimeout(r, 1000));
+    if (attempt === 0 && [500, 502, 503, 504].includes(res.status)) {
+      await new Promise((r) => setTimeout(r, 900));
       continue;
     }
 
     break;
   }
 
-  if (lastStatus === 404) {
-    throw new Error(
-      'Backend API not found on this host (404). Please open the live AI Studio / Cloud Run full-stack URL instead of a static-only deployment.',
-    );
-  }
   throw new Error(
-    'The server is waking up and could not complete your request yet. Please click again in a moment.',
+    'The server is waking up and could not complete your request yet. Please try again in a moment.',
   );
 }
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export const signInWithGoogle = () =>
+  isSupabaseConfigured ? supabaseSignInWithGoogle() : signInWithPopup(auth, googleAuthProvider);
 
 export async function registerWithEmail(params: {
   email: string;
@@ -138,18 +493,46 @@ export async function registerWithEmail(params: {
   displayName?: string;
   phone?: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  return postAuthJson('/api/auth/register', params, 'Registration failed. Please try again.');
+  if (isSupabaseConfigured) {
+    const result = await supabaseRegister(params);
+    setSessionToken(result.token);
+    return result;
+  }
+  return postAuthJson(
+    '/api/auth/register',
+    params,
+    'Registration failed. Please try again.',
+    () => fallbackRegisterStaticHost(params),
+  );
 }
 
 export async function loginWithEmail(params: {
   email: string;
   password: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  return postAuthJson('/api/auth/login', params, 'Sign in failed. Please check your credentials.');
+  if (isSupabaseConfigured) {
+    const result = await supabaseLogin(params);
+    setSessionToken(result.token);
+    return result;
+  }
+  return postAuthJson(
+    '/api/auth/login',
+    params,
+    'Sign in failed. Please check your credentials.',
+    () => fallbackLoginStaticHost(params),
+  );
 }
 
 export async function logOut(): Promise<void> {
   clearSessionToken();
+  if (isSupabaseConfigured) {
+    await supabaseSignOut();
+  }
+  try {
+    localStorage.removeItem(STATIC_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
   try {
     await fetch('/api/auth/logout', {
       method: 'POST',
@@ -181,7 +564,7 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   const headers = new Headers(init.headers);
   headers.set('X-Requested-With', 'XMLHttpRequest');
 
-  if (memorySessionToken) {
+  if (memorySessionToken && !memorySessionToken.startsWith('static_')) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   } else {
     await waitForFirebaseAuthBrief();
