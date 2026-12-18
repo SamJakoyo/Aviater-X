@@ -309,6 +309,23 @@ export async function getSupabaseAccessToken(): Promise<string | null> {
   if (!supabase) return null;
   try {
     const { data } = await supabase.auth.getSession();
+    const session = data.session;
+    if (!session) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (session.expires_at && session.expires_at - nowSec < 45) {
+      const { data: refreshed } = await supabase.auth.refreshSession();
+      return refreshed.session?.access_token ?? session.access_token ?? null;
+    }
+    return session.access_token ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshSupabaseAccessToken(): Promise<string | null> {
+  if (!supabase) return null;
+  try {
+    const { data } = await supabase.auth.refreshSession();
     return data.session?.access_token ?? null;
   } catch {
     return null;

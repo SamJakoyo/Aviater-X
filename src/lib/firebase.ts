@@ -13,6 +13,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import {
   getSupabaseAccessToken,
   isSupabaseConfigured,
+  refreshSupabaseAccessToken,
   supabaseLogin,
   supabaseRegister,
   supabaseResendConfirmation,
@@ -608,6 +609,17 @@ export async function loginWithEmail(params: {
     try {
       const result = await supabaseLogin({ email, password: params.password });
       setSessionToken(result.token);
+      // Best-effort sync HttpOnly server session cookie alongside Supabase Bearer JWT
+      fetch('/api/auth/firebase-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${result.token}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: '{}',
+      }).catch(() => undefined);
       return result;
     } catch (sbErr) {
       const msg = sbErr instanceof Error ? sbErr.message : '';
@@ -732,32 +744,61 @@ async function waitForFirebaseAuthBrief(): Promise<void> {
   }
 }
 
-export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  const headers = new Headers(init.headers);
-  headers.set('X-Requested-With', 'XMLHttpRequest');
-
-  if (memorySessionToken && !memorySessionToken.startsWith('static_')) {
-    headers.set('Authorization', `Bearer ${memorySessionToken}`);
-  } else if (isSupabaseConfigured) {
-    const sbToken = await getSupabaseAccessToken();
+async function resolveBearerToken(forceRefresh = false): Promise<string | null> {
+  if (isSupabaseConfigured) {
+    const sbToken = forceRefresh
+      ? await refreshSupabaseAccessToken()
+      : await getSupabaseAccessToken();
     if (sbToken) {
-      headers.set('Authorization', `Bearer ${sbToken}`);
-    }
-  } else {
-    await waitForFirebaseAuthBrief();
-    const user = auth.currentUser;
-    if (user) {
-      try {
-        const token = await user.getIdToken();
-        headers.set('Authorization', `Bearer ${token}`);
-      } catch {
-        // Fallback to HttpOnly session cookie if present
-      }
+      memorySessionToken = sbToken;
+      return sbToken;
     }
   }
 
-  if (typeof init.body === 'string' && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+  if (!forceRefresh && memorySessionToken && !memorySessionToken.startsWith('static_')) {
+    return memorySessionToken;
   }
-  return fetch(input, { ...init, credentials: 'include', headers });
+
+  await waitForFirebaseAuthBrief();
+  const fbUser = auth.currentUser;
+  if (fbUser) {
+    try {
+      const idToken = await fbUser.getIdToken(forceRefresh);
+      if (idToken) {
+        memorySessionToken = idToken;
+        return idToken;
+      }
+    } catch {
+      // Fallback to HttpOnly session cookie if present
+    }
+  }
+
+  return null;
+}
+
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const buildRequestInit = (token: string | null): RequestInit => {
+    const headers = new Headers(init.headers);
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return { ...init, credentials: 'include', headers };
+  };
+
+  const initialToken = await resolveBearerToken(false);
+  const res = await fetch(input, buildRequestInit(initialToken));
+
+  // If server returned 401, force-refresh Supabase/Firebase token once and retry
+  if (res.status === 401) {
+    const refreshedToken = await resolveBearerToken(true);
+    if (refreshedToken && refreshedToken !== initialToken) {
+      return fetch(input, buildRequestInit(refreshedToken));
+    }
+  }
+
+  return res;
 }

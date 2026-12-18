@@ -7,7 +7,11 @@ import {
   parseJsonSafe,
   recordFallbackDeposit,
 } from '../lib/firebase.ts';
-import { isSupabaseConfigured, supabaseRecordDeposit } from '../lib/supabase.ts';
+import {
+  getSupabaseAccessToken,
+  isSupabaseConfigured,
+  supabaseRecordDeposit,
+} from '../lib/supabase.ts';
 import type { UserProfile } from '../types.ts';
 
 interface MpesaDepositModalProps {
@@ -50,6 +54,7 @@ export default function MpesaDepositModal({
   const [receipt, setReceipt] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [failReason, setFailReason] = useState<string>('No amount was charged. You can try again anytime.');
+  const [needsReauth, setNeedsReauth] = useState(false);
 
   useEffect(() => {
     if (user?.phone && !phone) {
@@ -133,6 +138,7 @@ export default function MpesaDepositModal({
     setReceipt(null);
     setStatusMessage('');
     setFailReason('No amount was charged. You can try again anytime.');
+    setNeedsReauth(false);
   };
 
   const parsedAmount = Number(amount);
@@ -241,7 +247,32 @@ export default function MpesaDepositModal({
         return;
       }
 
+      if (res.status === 401) {
+        if (isSupabaseConfigured && user) {
+          const liveSbToken = await getSupabaseAccessToken();
+          if (liveSbToken) {
+            setPendingStk({
+              checkoutRequestId: `SUPABASE-${idempotencyKey}`,
+              merchantRequestId: `MR-${Date.now()}`,
+              amountKes: parsedAmount,
+              phone: phone.trim(),
+              mode: 'SANDBOX',
+              darajaSent: false,
+              customerMessage: 'Enter your M-PESA PIN to complete your deposit.',
+              sandboxConfirmSignature: 'SUPABASE_CONFIRM',
+              sandboxCancelSignature: 'SUPABASE_CANCEL',
+            });
+            setStep('handset');
+            return;
+          }
+        }
+        setNeedsReauth(true);
+        setError('Your login session expired or needs to be refreshed before sending an M-PESA STK Push.');
+        return;
+      }
+
       if (!res.ok || !data?.transaction) {
+        setNeedsReauth(false);
         setError(extractErrorMessage(data?.error, 'Unable to initiate STK Push right now. Please try again.'));
         return;
       }
@@ -407,8 +438,21 @@ export default function MpesaDepositModal({
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white">
-                  {error}
+                <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2.5">
+                  <div>{error}</div>
+                  {needsReauth && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetModal();
+                        onClose();
+                        onSignIn();
+                      }}
+                      className="w-full py-2 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                    >
+                      Sign In Again to Continue
+                    </button>
+                  )}
                 </div>
               )}
 
