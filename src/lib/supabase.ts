@@ -389,3 +389,83 @@ export function onSupabaseAuthChange(callback: () => void): () => void {
     data.subscription.unsubscribe();
   };
 }
+
+export async function supabaseLoadAdminRecords(): Promise<{
+  users: UserProfile[];
+  payments: PaymentTx[];
+  withdrawals: WithdrawalRecord[];
+} | null> {
+  if (!supabase) return null;
+  try {
+    const [profRes, depRes, wdRes] = await Promise.all([
+      supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(100),
+      supabase.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(60),
+      supabase
+        .from('withdrawal_requests')
+        .select('id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
+        .order('created_at', { ascending: false })
+        .limit(60),
+    ]);
+
+    const users =
+      !profRes.error && Array.isArray(profRes.data)
+        ? (profRes.data as ProfileRow[]).map(mapProfileRow)
+        : [];
+    const payments =
+      !depRes.error && Array.isArray(depRes.data)
+        ? (depRes.data as DepositRow[]).map((d) => ({
+            id: Number(d.id),
+            idempotencyKey: d.idempotency_key,
+            provider: 'MPESA',
+            environment: 'SANDBOX' as const,
+            phone: d.phone,
+            amountKes: Number(d.amount_kes),
+            currency: 'KES',
+            checkoutRequestId: d.checkout_request_id,
+            merchantRequestId: d.merchant_request_id,
+            mpesaReceipt: d.mpesa_receipt,
+            resultCode: d.status === 'COMPLETED' ? 0 : null,
+            resultDesc: d.result_desc,
+            status: (d.status as PaymentTx['status']) || 'COMPLETED',
+            accountCreditType: 'SANDBOX_CASH',
+            createdAt: d.created_at,
+          }))
+        : [];
+    const withdrawals =
+      !wdRes.error && Array.isArray(wdRes.data)
+        ? (
+            wdRes.data as (WithdrawalRow & {
+              tax_amount_kes?: number;
+              net_payout_kes?: number;
+            })[]
+          ).map((w) => ({
+            id: Number(w.id),
+            referenceCode: w.reference_code,
+            phone: w.phone,
+            grossAmountKes: Number(w.gross_amount_kes),
+            taxAmountKes: Number(w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2))),
+            netPayoutKes: Number(w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2))),
+            processingWindow: w.processing_window || '3-5 hours',
+            status: (w.status as WithdrawalRecord['status']) || 'PROCESSING',
+            createdAt: w.created_at,
+          }))
+        : [];
+
+    return { users, payments, withdrawals };
+  } catch {
+    return null;
+  }
+}
+
+export async function supabaseAdminUpdateWithdrawal(
+  id: number,
+  status: 'COMPLETED' | 'REJECTED',
+): Promise<boolean> {
+  if (!supabase) return false;
+  const { error } = await supabase.rpc('admin_update_withdrawal', {
+    p_id: id,
+    p_status: status,
+  });
+  return !error;
+}
+

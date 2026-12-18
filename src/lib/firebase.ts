@@ -31,6 +31,12 @@ const STATIC_SESSION_KEY = 'avx_static_session_v1';
 const STATIC_WITHDRAWALS_KEY = 'avx_static_withdrawals_v1';
 const STATIC_PAYMENTS_KEY = 'avx_static_payments_v1';
 
+export const OWNER_ADMIN_EMAIL = 'samjakoyo26@gmail.com';
+
+export function isOwnerAdmin(user: UserProfile | null | undefined): boolean {
+  return Boolean(user && user.email.trim().toLowerCase() === OWNER_ADMIN_EMAIL);
+}
+
 interface StoredStaticAccount {
   passwordSalt: string;
   passwordHash: string;
@@ -301,11 +307,16 @@ export function recordFallbackWithdrawal(params: {
   accounts[key] = { ...entry, user: updatedUser };
   writeStaticAccounts(accounts);
 
+  const taxAmountKes = Number((params.amountKes * 0.3).toFixed(2));
+  const netPayoutKes = Number((params.amountKes - taxAmountKes).toFixed(2));
+
   const withdrawal: WithdrawalRecord = {
     id: Date.now(),
     referenceCode: `WD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
     phone: params.phone,
     grossAmountKes: params.amountKes,
+    taxAmountKes,
+    netPayoutKes,
     processingWindow: '3-5 hours',
     status: 'PROCESSING',
     createdAt: new Date().toISOString(),
@@ -318,6 +329,60 @@ export function recordFallbackWithdrawal(params: {
     // Ignore
   }
   return { user: updatedUser, withdrawal };
+}
+
+export function getFallbackAdminRecords(): {
+  users: UserProfile[];
+  payments: PaymentTx[];
+  withdrawals: WithdrawalRecord[];
+} {
+  const accounts = readStaticAccounts();
+  const usersList: UserProfile[] = [];
+  const allPayments: PaymentTx[] = [];
+  const allWithdrawals: WithdrawalRecord[] = [];
+
+  for (const [email, entry] of Object.entries(accounts)) {
+    usersList.push(entry.user);
+    allPayments.push(...getFallbackPayments(email));
+    for (const w of getFallbackWithdrawals(email)) {
+      const tax = typeof w.taxAmountKes === 'number' ? w.taxAmountKes : Number((w.grossAmountKes * 0.3).toFixed(2));
+      const net = typeof w.netPayoutKes === 'number' ? w.netPayoutKes : Number((w.grossAmountKes - tax).toFixed(2));
+      allWithdrawals.push({ ...w, taxAmountKes: tax, netPayoutKes: net });
+    }
+  }
+
+  allPayments.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  allWithdrawals.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { users: usersList, payments: allPayments, withdrawals: allWithdrawals };
+}
+
+export function updateFallbackWithdrawalStatus(
+  id: number,
+  status: 'COMPLETED' | 'REJECTED',
+): boolean {
+  const accounts = readStaticAccounts();
+  for (const [email, entry] of Object.entries(accounts)) {
+    const list = getFallbackWithdrawals(email);
+    const idx = list.findIndex((w) => w.id === id);
+    if (idx !== -1 && list[idx].status === 'PROCESSING') {
+      list[idx] = { ...list[idx], status };
+      try {
+        localStorage.setItem(`${STATIC_WITHDRAWALS_KEY}:${email}`, JSON.stringify(list));
+      } catch {
+        // Ignore
+      }
+      if (status === 'REJECTED') {
+        const refunded: UserProfile = {
+          ...entry.user,
+          sandboxCashBalance: Number((entry.user.sandboxCashBalance + list[idx].grossAmountKes).toFixed(2)),
+        };
+        accounts[email] = { ...entry, user: refunded };
+        writeStaticAccounts(accounts);
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 async function fallbackRegisterStaticHost(params: {

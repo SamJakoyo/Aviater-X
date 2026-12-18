@@ -12,6 +12,7 @@ import {
   Users,
   HelpCircle,
 } from 'lucide-react';
+import { isOwnerAdmin } from '../lib/firebase.ts';
 import type { NavView, UserProfile } from '../types.ts';
 
 interface NavbarProps {
@@ -21,15 +22,6 @@ interface NavbarProps {
   onSignIn: () => void;
   onOpenDeposit: () => void;
 }
-
-const ADMIN_ROLES = new Set([
-  'SUPER_ADMIN',
-  'FINANCE_ADMIN',
-  'GAME_ADMIN',
-  'SUPPORT_ADMIN',
-  'MARKETING_ADMIN',
-  'ANALYTICS_ADMIN',
-]);
 
 export default function Navbar({
   activeView,
@@ -51,7 +43,7 @@ export default function Navbar({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const isAdmin = Boolean(user && ADMIN_ROLES.has(user.role));
+  const isAdmin = isOwnerAdmin(user);
 
   const go = (view: NavView) => {
     onNavigate(view);

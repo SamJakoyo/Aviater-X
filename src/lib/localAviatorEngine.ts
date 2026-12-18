@@ -7,12 +7,15 @@ import type {
   RecentCrashItem,
 } from '../types.ts';
 
-function generateCrashMultiplier(): number {
+const HEDGING_STORAGE_KEY = 'avx_admin_hedging_v1';
+
+function generateCrashMultiplier(hedgingFactorPct = 3.0): number {
+  const edge = Math.max(0.01, Math.min(0.25, hedgingFactorPct / 100));
   const buf = new Uint32Array(1);
   crypto.getRandomValues(buf);
   const u = buf[0] / 4294967296;
-  if (u < 0.03) return 1.0;
-  const raw = 0.97 / (1 - u);
+  if (u < edge) return 1.0;
+  const raw = (1 - edge) / (1 - u);
   return Math.max(1.0, Math.min(50.0, Number(raw.toFixed(2))));
 }
 
@@ -205,6 +208,54 @@ class LocalAviatorEngine {
   private onSnapshot: SnapshotListener | null = null;
   private onCrash: CrashListener | null = null;
   private onBalanceDelta: BalanceDeltaListener | null = null;
+  private hedgingFactor = 3.0;
+  private maxPayoutCapKes = 500000;
+
+  constructor() {
+    try {
+      const saved = localStorage.getItem(HEDGING_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as { hedgingFactor?: number; maxPayoutCapKes?: number };
+        if (typeof parsed.hedgingFactor === 'number') {
+          this.hedgingFactor = Math.max(1.0, Math.min(25.0, parsed.hedgingFactor));
+        }
+        if (typeof parsed.maxPayoutCapKes === 'number') {
+          this.maxPayoutCapKes = Math.max(10000, Math.min(10000000, parsed.maxPayoutCapKes));
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  public getHedgingConfig() {
+    return {
+      hedgingFactor: this.hedgingFactor,
+      effectiveRtpPercent: Number((100 - this.hedgingFactor).toFixed(1)),
+      maxPayoutCapKes: this.maxPayoutCapKes,
+    };
+  }
+
+  public setHedgingConfig(config: { hedgingFactor?: number; maxPayoutCapKes?: number }) {
+    if (typeof config.hedgingFactor === 'number' && Number.isFinite(config.hedgingFactor)) {
+      this.hedgingFactor = Number(Math.max(1.0, Math.min(25.0, config.hedgingFactor)).toFixed(1));
+    }
+    if (typeof config.maxPayoutCapKes === 'number' && Number.isFinite(config.maxPayoutCapKes)) {
+      this.maxPayoutCapKes = Math.round(Math.max(10000, Math.min(10000000, config.maxPayoutCapKes)));
+    }
+    try {
+      localStorage.setItem(
+        HEDGING_STORAGE_KEY,
+        JSON.stringify({
+          hedgingFactor: this.hedgingFactor,
+          maxPayoutCapKes: this.maxPayoutCapKes,
+        }),
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    return this.getHedgingConfig();
+  }
 
   public isRunning(): boolean {
     return this.running;
@@ -325,7 +376,7 @@ class LocalAviatorEngine {
     this.countdownMs = 4500;
     this.phaseStartedAt = Date.now();
     this.serverSeedHash = randomHex(32);
-    this.crashPoint = generateCrashMultiplier();
+    this.crashPoint = generateCrashMultiplier(this.hedgingFactor);
     this.bets.clear();
   }
 

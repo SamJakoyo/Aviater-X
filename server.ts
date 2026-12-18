@@ -140,6 +140,8 @@ async function computeHistoricalAnalytics(): Promise<{
   };
 }
 
+const OWNER_ADMIN_EMAIL = 'samjakoyo26@gmail.com';
+
 async function resolveAdminUser(req: AuthRequest, allowedRoles?: string[]) {
   if (!req.user) return null;
   const userRow = await getOrCreateUser({
@@ -148,6 +150,7 @@ async function resolveAdminUser(req: AuthRequest, allowedRoles?: string[]) {
     displayName: req.user.name,
     avatarUrl: req.user.picture,
   });
+  if (userRow.email.trim().toLowerCase() !== OWNER_ADMIN_EMAIL) return null;
   if (!ADMIN_ROLES.has(userRow.role)) return null;
   if (allowedRoles && userRow.role !== 'SUPER_ADMIN' && !allowedRoles.includes(userRow.role)) {
     return null;

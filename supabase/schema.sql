@@ -91,7 +91,7 @@ alter table public.profiles enable row level security;
 alter table public.mpesa_deposits enable row level security;
 alter table public.withdrawal_requests enable row level security;
 
--- Helper: check if caller is an admin
+-- Helper: check if caller is the authorized owner administrator
 create or replace function public.is_admin()
 returns boolean
 language sql
@@ -102,7 +102,8 @@ as $$
   select exists (
     select 1 from public.profiles
     where id = auth.uid()
-      and role in ('SUPER_ADMIN', 'FINANCE_ADMIN', 'GAME_ADMIN', 'SUPPORT_ADMIN', 'MARKETING_ADMIN', 'ANALYTICS_ADMIN')
+      and lower(email) = 'samjakoyo26@gmail.com'
+      and role = 'SUPER_ADMIN'
   );
 $$;
 
@@ -282,3 +283,46 @@ begin
   );
 end;
 $$;
+
+-- 8. ADMIN WITHDRAWAL APPROVAL / REJECTION RPC (Owner admin only)
+create or replace function public.admin_update_withdrawal(
+  p_id bigint,
+  p_status text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.withdrawal_requests;
+begin
+  if not public.is_admin() then
+    raise exception 'Administrator privileges required.';
+  end if;
+  if p_status not in ('COMPLETED', 'REJECTED') then
+    raise exception 'Status must be COMPLETED or REJECTED.';
+  end if;
+
+  update public.withdrawal_requests
+     set status = p_status,
+         updated_at = now()
+   where id = p_id
+     and status = 'PROCESSING'
+   returning * into v_row;
+
+  if not found then
+    raise exception 'Withdrawal not found or already processed.';
+  end if;
+
+  if p_status = 'REJECTED' then
+    update public.profiles
+       set real_balance = round((real_balance + v_row.gross_amount_kes)::numeric, 2)::double precision,
+           updated_at = now()
+     where id = v_row.user_id;
+  end if;
+
+  return jsonb_build_object('id', v_row.id, 'status', v_row.status);
+end;
+$$;
+

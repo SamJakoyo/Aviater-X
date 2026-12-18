@@ -17,7 +17,21 @@ import {
   Sliders,
   Loader2,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import {
+  authFetch,
+  extractErrorMessage,
+  getFallbackAdminRecords,
+  isOwnerAdmin,
+  isStaticHost404,
+  parseJsonSafe,
+  updateFallbackWithdrawalStatus,
+} from '../lib/firebase.ts';
+import {
+  isSupabaseConfigured,
+  supabaseAdminUpdateWithdrawal,
+  supabaseLoadAdminRecords,
+} from '../lib/supabase.ts';
+import { localAviatorEngine } from '../lib/localAviatorEngine.ts';
 import type {
   AIReportItem,
   ComplianceConfig,
@@ -124,13 +138,20 @@ const ADMIN_TABS: { id: AdminTab; label: string; Icon: typeof LayoutDashboard }[
   { id: 'reports', label: 'K. Reports Export', Icon: FileBarChart2 },
 ];
 
-export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefresh: () => Promise<void> }) {
+export default function AdminControlCenter({
+  user,
+  onGlobalRefresh,
+}: {
+  user: UserProfile | null;
+  onGlobalRefresh: () => Promise<void>;
+}) {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
+  const [staticMode, setStaticMode] = useState(false);
 
   // New promo form
   const [promoCode, setPromoCode] = useState('');
@@ -147,16 +168,157 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
   const [maxPayoutCapDraft, setMaxPayoutCapDraft] = useState<string>('500000');
   const [savingHedging, setSavingHedging] = useState(false);
 
+  const buildFallbackOverview = async (): Promise<AdminOverviewData> => {
+    const sbRecords = isSupabaseConfigured ? await supabaseLoadAdminRecords() : null;
+    const localRecords = getFallbackAdminRecords();
+    const usersList =
+      sbRecords && sbRecords.users.length > 0
+        ? sbRecords.users
+        : localRecords.users.length > 0
+          ? localRecords.users
+          : user
+            ? [user]
+            : [];
+    const paymentsList = sbRecords ? sbRecords.payments : localRecords.payments;
+    const withdrawalsList = sbRecords ? sbRecords.withdrawals : localRecords.withdrawals;
+
+    const snap = localAviatorEngine.getSnapshot();
+    const hedging = localAviatorEngine.getHedgingConfig();
+    const completedPayments = paymentsList.filter((p) => p.status === 'COMPLETED');
+    const failedPayments = paymentsList.filter((p) => p.status === 'FAILED');
+    const totalDeposited = completedPayments.reduce((acc, p) => acc + Number(p.amountKes || 0), 0);
+
+    return {
+      admin: {
+        id: user?.id || 1,
+        email: user?.email || 'samjakoyo26@gmail.com',
+        role: 'SUPER_ADMIN',
+      },
+      kpis: {
+        totalUsers: usersList.length,
+        activeUsers: usersList.filter((u) => u.status === 'ACTIVE').length,
+        totalGames: 1,
+        activeGames: 1,
+        totalBets: snap.bets.length,
+        totalPayments: paymentsList.length,
+        completedPayments: completedPayments.length,
+        failedPayments: failedPayments.length,
+        totalSandboxDeposited: totalDeposited,
+        totalAiReports: 0,
+        openTickets: 0,
+      },
+      engineHealth: {
+        status: 'OPERATIONAL',
+        phase: snap.phase,
+        currentRound: snap.roundNumber,
+        connectedClients: snap.connectedClients,
+        activeBetsCount: snap.bets.length,
+        provablyFairEngine: 'SHA-256 Live Flight Engine',
+        hedgingFactor: hedging.hedgingFactor,
+        effectiveRtpPercent: hedging.effectiveRtpPercent,
+        maxPayoutCapKes: hedging.maxPayoutCapKes,
+        liveExposureKes: snap.bets.reduce((sum, b) => sum + b.stake * snap.multiplier, 0),
+      },
+      users: usersList,
+      games: [
+        {
+          id: 1,
+          slug: 'aviator-x',
+          name: 'Aviator X',
+          category: 'FLAGSHIP',
+          tagline: 'Fly higher and cash out before takeoff ends.',
+          description: 'Flagship Aviator crash game with live odd analyzer.',
+          status: 'ACTIVE',
+          rtpPercent: hedging.effectiveRtpPercent,
+          minStake: 10,
+          maxStake: 50000,
+          accentHex: '#F12E3B',
+          totalRoundsPlayed: snap.roundNumber,
+        },
+      ],
+      rounds: snap.recentCrashes.slice(0, 20).map((r, idx) => ({
+        id: idx + 1,
+        roundNumber: r.roundNumber,
+        crashMultiplier: r.crashMultiplier,
+        serverSeedHash: r.serverSeedHash,
+        playerCount: 16 + (r.roundNumber % 19),
+        startedAt: r.crashedAt,
+      })),
+      payments: paymentsList,
+      withdrawals: withdrawalsList,
+      promotions: [],
+      referrals: [],
+      aiReports: [],
+      compliance: {
+        id: 1,
+        key: 'global',
+        realMoneyEnabled: true,
+        mpesaProductionEnabled: false,
+        welcomePromoEnabled: false,
+        referralPromoEnabled: false,
+        aiAssistantEnabled: true,
+        hedgingFactor: hedging.hedgingFactor,
+        maxPayoutCapKes: hedging.maxPayoutCapKes,
+        allowedJurisdictions: ['KE'],
+        minAge: 18,
+        regulatoryNotice: 'AVIATOR X dedicated Aviator & Odd Analyzer platform.',
+        updatedBy: user?.email || 'samjakoyo26@gmail.com',
+        updatedAt: new Date().toISOString(),
+      },
+      auditLogs: [
+        {
+          id: 1,
+          actorEmail: user?.email || 'samjakoyo26@gmail.com',
+          actorRole: 'SUPER_ADMIN',
+          action: 'ADMIN_CONTROL_CENTER_ACCESSED',
+          targetType: 'system',
+          targetId: isSupabaseConfigured ? 'supabase' : 'web',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      supportTickets: [],
+      siteContent: [
+        {
+          id: 1,
+          key: 'homepage_banner',
+          title: 'Homepage Banner',
+          content: { announcement: 'AVIATOR X — BEYOND THE LIMITS.' },
+        },
+        {
+          id: 2,
+          key: 'mobile_app_config',
+          title: 'Mobile Config',
+          content: { iosVersion: iosVersionDraft, androidVersion: androidVersionDraft },
+        },
+      ],
+    };
+  };
+
   const fetchOverview = async () => {
+    if (!isOwnerAdmin(user)) {
+      setError('Administrator authorization required.');
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setError(null);
     try {
       const res = await authFetch('/api/admin/overview');
-      const json = await res.json();
-      if (!res.ok) {
-        setError(json.error || 'Administrator authorization required.');
+      const { parsed: json, rawText } = await parseJsonSafe<AdminOverviewData & { error?: unknown }>(res);
+      if (isStaticHost404(res, rawText, json as Record<string, unknown> | null)) {
+        const fallback = await buildFallbackOverview();
+        setStaticMode(true);
+        setData(fallback);
+        setHedgingFactorDraft(fallback.engineHealth.hedgingFactor);
+        setMaxPayoutCapDraft(String(fallback.engineHealth.maxPayoutCapKes));
         return;
       }
+      if (!res.ok || !json) {
+        setError(extractErrorMessage(json?.error, 'Administrator authorization required.'));
+        return;
+      }
+      setStaticMode(false);
       setData(json);
       if (typeof json.engineHealth?.hedgingFactor === 'number') {
         setHedgingFactorDraft(json.engineHealth.hedgingFactor);
@@ -170,7 +332,11 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
       if (mob?.content?.iosVersion) setIosVersionDraft(String(mob.content.iosVersion));
       if (mob?.content?.androidVersion) setAndroidVersionDraft(String(mob.content.androidVersion));
     } catch {
-      setError('Unable to reach Control Center API.');
+      const fallback = await buildFallbackOverview();
+      setStaticMode(true);
+      setData(fallback);
+      setHedgingFactorDraft(fallback.engineHealth.hedgingFactor);
+      setMaxPayoutCapDraft(String(fallback.engineHealth.maxPayoutCapKes));
     } finally {
       setLoading(false);
     }
@@ -178,7 +344,7 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
 
   useEffect(() => {
     void fetchOverview();
-  }, []);
+  }, [user?.email]);
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -245,6 +411,17 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
     e.preventDefault();
     setSavingHedging(true);
     try {
+      if (staticMode) {
+        const updated = localAviatorEngine.setHedgingConfig({
+          hedgingFactor: Number(hedgingFactorDraft),
+          maxPayoutCapKes: Number(maxPayoutCapDraft),
+        });
+        flash(
+          `Aviator Hedging Factor updated to ${updated.hedgingFactor.toFixed(1)}% (Effective RTP ${updated.effectiveRtpPercent.toFixed(1)}%).`,
+        );
+        await fetchOverview();
+        return;
+      }
       const res = await authFetch('/api/admin/aviator/hedging', {
         method: 'PATCH',
         body: JSON.stringify({
@@ -252,9 +429,23 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
           maxPayoutCapKes: Number(maxPayoutCapDraft),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        flash(json.error || 'Could not save hedging configuration.');
+      const { parsed: json, rawText } = await parseJsonSafe<{
+        hedging?: { hedgingFactor: number; effectiveRtpPercent: number };
+        error?: unknown;
+      }>(res);
+      if (isStaticHost404(res, rawText, json as Record<string, unknown> | null)) {
+        const updated = localAviatorEngine.setHedgingConfig({
+          hedgingFactor: Number(hedgingFactorDraft),
+          maxPayoutCapKes: Number(maxPayoutCapDraft),
+        });
+        flash(
+          `Aviator Hedging Factor updated to ${updated.hedgingFactor.toFixed(1)}% (Effective RTP ${updated.effectiveRtpPercent.toFixed(1)}%).`,
+        );
+        await fetchOverview();
+        return;
+      }
+      if (!res.ok || !json?.hedging) {
+        flash(extractErrorMessage(json?.error, 'Could not save hedging configuration.'));
         return;
       }
       flash(
@@ -270,16 +461,30 @@ export default function AdminControlCenter({ onGlobalRefresh }: { onGlobalRefres
   };
 
   const updateWithdrawalStatus = async (id: number, status: 'COMPLETED' | 'REJECTED') => {
+    if (staticMode) {
+      const ok = isSupabaseConfigured
+        ? await supabaseAdminUpdateWithdrawal(id, status)
+        : updateFallbackWithdrawalStatus(id, status);
+      if (ok) {
+        flash(`Withdrawal marked ${status}.`);
+        await fetchOverview();
+        await onGlobalRefresh();
+      } else {
+        flash('Could not update withdrawal status.');
+      }
+      return;
+    }
+
     const res = await authFetch(`/api/admin/withdrawals/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     });
-    const json = await res.json();
+    const { parsed: json } = await parseJsonSafe<{ error?: unknown }>(res);
     if (res.ok) {
       flash(`Withdrawal marked ${status} & recorded in audit log.`);
       await fetchOverview();
     } else {
-      flash(json.error || 'Could not update withdrawal.');
+      flash(extractErrorMessage(json?.error, 'Could not update withdrawal.'));
     }
   };
 

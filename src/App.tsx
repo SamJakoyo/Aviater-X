@@ -7,6 +7,7 @@ import {
   getFallbackSessionUser,
   getFallbackWithdrawals,
   getSessionToken,
+  isOwnerAdmin,
   isStaticHost404,
   logOut,
   parseJsonSafe,
@@ -429,6 +430,11 @@ export default function App() {
   };
 
   const handleNavigate = (view: NavView) => {
+    if (view === 'admin' && !isOwnerAdmin(user)) {
+      setActiveView('dashboard');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -536,7 +542,9 @@ export default function App() {
         />
       )}
 
-      {activeView === 'admin' && <AdminControlCenter onGlobalRefresh={fetchBootstrap} />}
+      {activeView === 'admin' && isOwnerAdmin(user) && (
+        <AdminControlCenter user={user} onGlobalRefresh={fetchBootstrap} />
+      )}
 
       <MpesaDepositModal
         open={depositOpen}

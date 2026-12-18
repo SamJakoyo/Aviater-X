@@ -17,6 +17,7 @@ import {
   ArrowRight,
   Sparkles,
 } from 'lucide-react';
+import { isOwnerAdmin } from '../lib/firebase.ts';
 import type {
   AnalyticsSummary,
   AviatorSnapshot,
@@ -38,15 +39,6 @@ interface DashboardViewProps {
   onOpenWithdraw: () => void;
   onSignIn: () => void;
 }
-
-const ADMIN_ROLES = new Set([
-  'SUPER_ADMIN',
-  'FINANCE_ADMIN',
-  'GAME_ADMIN',
-  'SUPPORT_ADMIN',
-  'MARKETING_ADMIN',
-  'ANALYTICS_ADMIN',
-]);
 
 const IMG_AVIATOR = '/src/assets/images/aviator_flagship_banner_1797418520457.jpg';
 const IMG_ANALYZER = '/src/assets/images/ai_flight_radar_1797418513940.jpg';
@@ -70,7 +62,7 @@ export default function DashboardView({
     return () => clearInterval(id);
   }, []);
 
-  const isAdmin = Boolean(user && ADMIN_ROLES.has(user.role));
+  const isAdmin = isOwnerAdmin(user);
   const totalGames = bets.length > 0 ? bets.length : analytics?.sampleSize || 40;
   const totalSessions = Math.max(1, Math.ceil(totalGames / 4));
   const wonCount = bets.filter((b) => b.status === 'WON' || b.status === 'CASHED_OUT').length;
