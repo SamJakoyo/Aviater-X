@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import https from 'https';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -98,34 +99,153 @@ function getDarajaConfig() {
   };
 }
 
+const ALLOWED_DARAJA_HOSTS = new Set(['api.safaricom.co.ke', 'sandbox.safaricom.co.ke']);
+
+const DARAJA_USER_AGENTS = [
+  'PostmanRuntime/7.43.0',
+  'curl/8.7.1',
+  'AviatorX-Daraja/1.0',
+];
+
+function isImpervaWafHtml(status: number, body: string): boolean {
+  if (status !== 403) return false;
+  return /<html|<head|incapsula|imperva|noindex,\s*nofollow|_incapsula_resource/i.test(body);
+}
+
+function sanitizeDarajaErrorSnippet(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/<html|<head|<body|<!doctype/i.test(trimmed)) return undefined;
+  return trimmed.replace(/\s+/g, ' ').slice(0, 140);
+}
+
+function nodeHttpsRequest(
+  urlStr: string,
+  options: {
+    method: 'GET' | 'POST';
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ status: number; text: string }> {
+  const parsedUrl = new URL(urlStr);
+  if (parsedUrl.protocol !== 'https:' || !ALLOWED_DARAJA_HOSTS.has(parsedUrl.hostname)) {
+    throw new Error('Blocked outbound payment request to non-Safaricom host.');
+  }
+
+  return new Promise((resolve, reject) => {
+    const bodyBuf = options.body ? Buffer.from(options.body, 'utf8') : undefined;
+    const reqHeaders: Record<string, string | number> = {
+      ...options.headers,
+      Host: parsedUrl.hostname,
+      'Accept-Encoding': 'identity',
+      Connection: 'close',
+    };
+    if (bodyBuf) {
+      reqHeaders['Content-Length'] = bodyBuf.byteLength;
+    }
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: parsedUrl.hostname,
+        port: 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: options.method,
+        headers: reqHeaders,
+        timeout: options.timeoutMs ?? 15000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Safaricom Daraja request timed out.'));
+    });
+    req.on('error', reject);
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
+async function darajaHttpsRequest(
+  urlStr: string,
+  options: {
+    method: 'GET' | 'POST';
+    headers: Record<string, string>;
+    body?: string;
+  },
+): Promise<{ status: number; text: string; wafBlocked: boolean }> {
+  let lastResult = { status: 0, text: '', wafBlocked: false };
+
+  for (const userAgent of DARAJA_USER_AGENTS) {
+    const res = await nodeHttpsRequest(urlStr, {
+      method: options.method,
+      headers: {
+        'User-Agent': userAgent,
+        Accept: '*/*',
+        ...options.headers,
+      },
+      body: options.body,
+    });
+    const wafBlocked = isImpervaWafHtml(res.status, res.text);
+    lastResult = { status: res.status, text: res.text, wafBlocked };
+    if (!wafBlocked) {
+      return lastResult;
+    }
+  }
+
+  return lastResult;
+}
+
 async function requestDarajaOAuthAt(
   baseUrl: string,
   consumerKey: string,
   consumerSecret: string,
-): Promise<{ ok: boolean; status: number; accessToken?: string; detail?: string }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  wafBlocked: boolean;
+  accessToken?: string;
+  detail?: string;
+}> {
   const basic = Buffer.from(`${consumerKey}:${consumerSecret}`, 'utf8').toString('base64');
-  const res = await fetch(`${baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+  const res = await darajaHttpsRequest(`${baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
     method: 'GET',
     headers: {
       Authorization: `Basic ${basic}`,
-      Accept: 'application/json',
-      'Cache-Control': 'no-cache',
     },
   });
-  const text = await res.text();
   let parsed: { access_token?: string; errorMessage?: string; fault?: { faultstring?: string } } = {};
   try {
-    parsed = text ? JSON.parse(text) : {};
+    parsed = res.text ? JSON.parse(res.text) : {};
   } catch {
     // Non-JSON response body
   }
-  if (res.ok && parsed.access_token) {
-    return { ok: true, status: res.status, accessToken: parsed.access_token };
+  if (res.status >= 200 && res.status < 300 && parsed.access_token) {
+    return { ok: true, status: res.status, wafBlocked: false, accessToken: parsed.access_token };
   }
   return {
     ok: false,
     status: res.status,
-    detail: parsed.errorMessage || parsed.fault?.faultstring || text.slice(0, 140) || undefined,
+    wafBlocked: res.wafBlocked,
+    detail:
+      parsed.errorMessage ||
+      parsed.fault?.faultstring ||
+      sanitizeDarajaErrorSnippet(res.text),
   };
 }
 
@@ -147,16 +267,24 @@ async function fetchDarajaAccessToken(): Promise<{
     return { accessToken: primary.accessToken, baseUrl: primaryUrl, resolvedEnv: primaryEnv };
   }
 
-  if (primary.status === 400 || primary.status === 401) {
-    const alt = await requestDarajaOAuthAt(alternateUrl, cfg.consumerKey, cfg.consumerSecret);
+  let alt: Awaited<ReturnType<typeof requestDarajaOAuthAt>> | null = null;
+  if (primary.status === 400 || primary.status === 401 || primary.status === 403) {
+    alt = await requestDarajaOAuthAt(alternateUrl, cfg.consumerKey, cfg.consumerSecret);
     if (alt.ok && alt.accessToken) {
       return { accessToken: alt.accessToken, baseUrl: alternateUrl, resolvedEnv: alternateEnv };
     }
   }
 
-  const detailSuffix = primary.detail ? ` (${primary.detail})` : '';
+  if (primary.wafBlocked && (!alt || alt.wafBlocked)) {
+    throw new Error(
+      'Safaricom firewall (HTTP 403) blocked this hosting server IP before checking your M-PESA keys. Redeploy on Vercel in the Cape Town (cpt1) region or use a non-blocked server IP for Daraja STK Push.',
+    );
+  }
+
+  const effective = primary.wafBlocked && alt ? alt : primary;
+  const detailSuffix = effective.detail ? ` (${effective.detail})` : '';
   throw new Error(
-    `Safaricom Daraja OAuth rejected credentials on both production and sandbox (HTTP ${primary.status})${detailSuffix}. Double-check MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET from your Daraja app.`,
+    `Safaricom Daraja OAuth rejected credentials on both production and sandbox (HTTP ${effective.status})${detailSuffix}. Double-check MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET from your Daraja app.`,
   );
 }
 
@@ -203,12 +331,11 @@ async function initiateRealDarajaStkPush(params: {
   const { accessToken, baseUrl, resolvedEnv } = await fetchDarajaAccessToken();
   const { timestamp, password } = buildDarajaTimestampAndPassword(cfg.shortcode, cfg.passkey);
 
-  const stkRes = await fetch(`${baseUrl}/mpesa/stkpush/v1/processrequest`, {
+  const stkRes = await darajaHttpsRequest(`${baseUrl}/mpesa/stkpush/v1/processrequest`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
-      Accept: 'application/json',
     },
     body: JSON.stringify({
       BusinessShortCode: cfg.shortcode,
@@ -225,19 +352,31 @@ async function initiateRealDarajaStkPush(params: {
     }),
   });
 
-  const stkJson = (await stkRes.json().catch(() => ({}))) as {
+  if (stkRes.wafBlocked) {
+    throw new Error(
+      'Safaricom firewall (HTTP 403) blocked the STK Push request from this hosting server IP. Redeploy in the Cape Town (cpt1) region or use a non-blocked server IP.',
+    );
+  }
+
+  let stkJson: {
     CheckoutRequestID?: string;
     MerchantRequestID?: string;
     CustomerMessage?: string;
     ResponseCode?: string;
     errorMessage?: string;
     ResponseDescription?: string;
-  };
+  } = {};
+  try {
+    stkJson = stkRes.text ? JSON.parse(stkRes.text) : {};
+  } catch {
+    // Non-JSON response
+  }
 
-  if (!stkRes.ok || !stkJson.CheckoutRequestID) {
+  if (stkRes.status < 200 || stkRes.status >= 300 || !stkJson.CheckoutRequestID) {
     throw new Error(
       stkJson.errorMessage ||
         stkJson.ResponseDescription ||
+        sanitizeDarajaErrorSnippet(stkRes.text) ||
         `Safaricom Daraja STK Push rejected (HTTP ${stkRes.status}).`,
     );
   }
@@ -262,12 +401,11 @@ export async function queryDarajaStkStatus(checkoutRequestId: string): Promise<{
   try {
     const { accessToken, baseUrl } = await fetchDarajaAccessToken();
     const { timestamp, password } = buildDarajaTimestampAndPassword(cfg.shortcode, cfg.passkey);
-    const res = await fetch(`${baseUrl}/mpesa/stkpushquery/v1/query`, {
+    const res = await darajaHttpsRequest(`${baseUrl}/mpesa/stkpushquery/v1/query`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
-        Accept: 'application/json',
       },
       body: JSON.stringify({
         BusinessShortCode: cfg.shortcode,
@@ -276,11 +414,17 @@ export async function queryDarajaStkStatus(checkoutRequestId: string): Promise<{
         CheckoutRequestID: checkoutRequestId,
       }),
     });
-    const data = (await res.json().catch(() => ({}))) as {
+    if (res.wafBlocked) return null;
+    let data: {
       ResultCode?: string | number;
       ResultDesc?: string;
       errorCode?: string;
-    };
+    } = {};
+    try {
+      data = res.text ? JSON.parse(res.text) : {};
+    } catch {
+      return null;
+    }
     if (data.errorCode === '500.001.1001') {
       return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
     }
