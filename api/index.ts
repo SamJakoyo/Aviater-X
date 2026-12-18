@@ -887,6 +887,724 @@ app.get('/api/me', async (req, res) => {
 });
 
 // =========================================================================
+// M-PESA DARAJA STK PUSH, STATUS QUERY, CALLBACK & WITHDRAWAL ROUTES
+// =========================================================================
+const MPESA_MIN_DEPOSIT_KES = 10;
+const MPESA_MAX_DEPOSIT_KES = 70000;
+const MPESA_MIN_WITHDRAW_KES = 1500;
+const MPESA_MAX_WITHDRAW_KES = 500000;
+const MPESA_HMAC_SECRET = (process.env['MPESA_CALLBACK_SECRET'] || '').trim() || SESSION_SECRET;
+
+function normalizeKenyanPhoneServerless(raw: string): string | null {
+  const digits = raw.replace(/\D/g, '');
+  if (/^254(7|1)\d{8}$/.test(digits)) return digits;
+  if (/^0(7|1)\d{8}$/.test(digits)) return `254${digits.slice(1)}`;
+  if (/^(7|1)\d{8}$/.test(digits)) return `254${digits}`;
+  return null;
+}
+
+function getServerlessDarajaConfig() {
+  const consumerKey = (process.env['MPESA_CONSUMER_KEY'] || '').trim();
+  const consumerSecret = (process.env['MPESA_CONSUMER_SECRET'] || '').trim();
+  const shortcode = (process.env['MPESA_SHORTCODE'] || '174379').trim();
+  const partyB = (process.env['MPESA_PARTY_B'] || shortcode).trim();
+  const passkey = (process.env['MPESA_PASSKEY'] || '').trim();
+  const transactionType =
+    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline'
+      ? 'CustomerBuyGoodsOnline'
+      : 'CustomerPayBillOnline';
+  const isProd = (process.env['MPESA_ENV'] || '').trim().toLowerCase() === 'production';
+  const baseUrl = isProd ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke';
+  const hasCreds = Boolean(consumerKey && consumerSecret && passkey);
+  return {
+    consumerKey,
+    consumerSecret,
+    shortcode,
+    partyB,
+    passkey,
+    transactionType,
+    isProd,
+    baseUrl,
+    hasCreds,
+  };
+}
+
+interface SignedMpesaPayload {
+  checkoutRequestId: string;
+  uid: string;
+  phone: string;
+  amountKes: number;
+  idempotencyKey: string;
+  resultCode?: number;
+  exp: number;
+}
+
+function signMpesaPayload(payload: Omit<SignedMpesaPayload, 'exp'>): string {
+  const full: SignedMpesaPayload = { ...payload, exp: Date.now() + 20 * 60 * 1000 };
+  const encoded = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', MPESA_HMAC_SECRET).update(encoded).digest('base64url');
+  return `mp.${encoded}.${sig}`;
+}
+
+function verifyMpesaPayload(token: string): SignedMpesaPayload | null {
+  if (!token || !token.startsWith('mp.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  const expected = crypto.createHmac('sha256', MPESA_HMAC_SECRET).update(encoded).digest('base64url');
+  try {
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedMpesaPayload;
+    if (!parsed.checkoutRequestId || !parsed.uid || !parsed.exp || parsed.exp < Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchServerlessDarajaToken(): Promise<string> {
+  const cfg = getServerlessDarajaConfig();
+  const res = await fetch(`${cfg.baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${cfg.consumerKey}:${cfg.consumerSecret}`).toString('base64')}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Safaricom Daraja OAuth failed (HTTP ${res.status}). Check MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET.`);
+  }
+  const json = (await res.json()) as { access_token?: string };
+  if (!json.access_token) {
+    throw new Error('Safaricom Daraja returned an empty access token.');
+  }
+  return json.access_token;
+}
+
+function buildDarajaAuthBlock(shortcode: string, passkey: string): { timestamp: string; password: string } {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const timestamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+  const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
+  return { timestamp, password };
+}
+
+async function sendServerlessDarajaStkPush(params: {
+  phone: string;
+  amountKes: number;
+  accountRef: string;
+  originUrl: string;
+}): Promise<{ CheckoutRequestID: string; MerchantRequestID: string; CustomerMessage: string }> {
+  const cfg = getServerlessDarajaConfig();
+  const callbackSecret = (process.env['MPESA_CALLBACK_SECRET'] || '').trim();
+  const callbackUrl =
+    (process.env['MPESA_CALLBACK_URL'] || '').trim() ||
+    `${params.originUrl.replace(/\/$/, '')}/api/payments/mpesa/callback${callbackSecret ? `?token=${encodeURIComponent(callbackSecret)}` : ''}`;
+
+  const token = await fetchServerlessDarajaToken();
+  const { timestamp, password } = buildDarajaAuthBlock(cfg.shortcode, cfg.passkey);
+
+  const res = await fetch(`${cfg.baseUrl}/mpesa/stkpush/v1/processrequest`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      BusinessShortCode: cfg.shortcode,
+      Password: password,
+      Timestamp: timestamp,
+      TransactionType: cfg.transactionType,
+      Amount: Math.round(params.amountKes),
+      PartyA: params.phone,
+      PartyB: cfg.partyB,
+      PhoneNumber: params.phone,
+      CallBackURL: callbackUrl,
+      AccountReference: params.accountRef.slice(0, 12),
+      TransactionDesc: 'AVIATOR X Deposit',
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    CheckoutRequestID?: string;
+    MerchantRequestID?: string;
+    CustomerMessage?: string;
+    errorMessage?: string;
+    ResponseDescription?: string;
+  };
+
+  if (!res.ok || !data.CheckoutRequestID) {
+    throw new Error(
+      data.errorMessage ||
+        data.ResponseDescription ||
+        `Safaricom Daraja STK Push rejected (HTTP ${res.status}).`,
+    );
+  }
+
+  return {
+    CheckoutRequestID: data.CheckoutRequestID,
+    MerchantRequestID: data.MerchantRequestID || `MR_${Date.now()}`,
+    CustomerMessage:
+      data.CustomerMessage ||
+      'M-PESA STK Push sent to your phone. Enter your M-PESA PIN on your handset to complete.',
+  };
+}
+
+async function queryServerlessDarajaStatus(checkoutRequestId: string): Promise<{
+  status: 'PENDING' | 'COMPLETED' | 'FAILED';
+  resultCode?: number;
+  resultDesc?: string;
+} | null> {
+  const cfg = getServerlessDarajaConfig();
+  if (!cfg.hasCreds) return null;
+  try {
+    const token = await fetchServerlessDarajaToken();
+    const { timestamp, password } = buildDarajaAuthBlock(cfg.shortcode, cfg.passkey);
+    const res = await fetch(`${cfg.baseUrl}/mpesa/stkpushquery/v1/query`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        BusinessShortCode: cfg.shortcode,
+        Password: password,
+        Timestamp: timestamp,
+        CheckoutRequestID: checkoutRequestId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ResultCode?: string | number;
+      ResultDesc?: string;
+      errorCode?: string;
+    };
+    if (data.errorCode === '500.001.1001') {
+      return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
+    }
+    if (data.ResultCode !== undefined && data.ResultCode !== null && String(data.ResultCode) !== '') {
+      const code = Number(data.ResultCode);
+      if (code === 0) {
+        return {
+          status: 'COMPLETED',
+          resultCode: 0,
+          resultDesc: data.ResultDesc || 'The service request is processed successfully.',
+        };
+      }
+      return {
+        status: 'FAILED',
+        resultCode: Number.isFinite(code) ? code : 1032,
+        resultDesc: data.ResultDesc || 'M-PESA payment was cancelled or failed.',
+      };
+    }
+    return { status: 'PENDING', resultDesc: 'Waiting for M-PESA confirmation...' };
+  } catch {
+    return null;
+  }
+}
+
+async function creditSupabaseDepositIdempotent(params: {
+  uid: string;
+  accessToken?: string;
+  checkoutRequestId: string;
+  phone: string;
+  amountKes: number;
+  idempotencyKey: string;
+  mpesaReceipt?: string;
+}): Promise<{ receipt: string; balanceAfter?: number }> {
+  const fallbackReceipt =
+    params.mpesaReceipt || `MPX${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  if (!isSupabaseEnabled) {
+    return { receipt: fallbackReceipt };
+  }
+
+  // Prefer service role for webhook & idempotent PENDING -> COMPLETED transitions
+  if (SUPABASE_SERVICE_KEY) {
+    const sbAdmin = createSupabaseForRequest();
+    if (sbAdmin) {
+      const { data: existing } = await sbAdmin
+        .from('mpesa_deposits')
+        .select('id, status, mpesa_receipt, amount_kes, user_id')
+        .eq('checkout_request_id', params.checkoutRequestId)
+        .maybeSingle();
+
+      if (existing) {
+        if (existing.status === 'COMPLETED') {
+          return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
+        }
+        const { data: updatedRows } = await sbAdmin
+          .from('mpesa_deposits')
+          .update({
+            status: 'COMPLETED',
+            mpesa_receipt: fallbackReceipt,
+            result_desc: 'The service request is processed successfully.',
+          })
+          .eq('id', existing.id)
+          .eq('status', 'PENDING')
+          .select('id');
+
+        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+          const { data: prof } = await sbAdmin
+            .from('profiles')
+            .select('real_balance')
+            .eq('id', existing.user_id)
+            .maybeSingle();
+          const newBal = Number((Number(prof?.real_balance ?? 0) + Number(existing.amount_kes)).toFixed(2));
+          await sbAdmin
+            .from('profiles')
+            .update({ real_balance: newBal, phone: params.phone, updated_at: new Date().toISOString() })
+            .eq('id', existing.user_id);
+          return { receipt: fallbackReceipt, balanceAfter: newBal };
+        }
+        return { receipt: fallbackReceipt };
+      }
+    }
+  }
+
+  // Fallback to authenticated user's atomic Supabase RPC
+  if (params.accessToken) {
+    const sbUser = createSupabaseForRequest(params.accessToken);
+    if (sbUser) {
+      const { data, error } = await sbUser.rpc('record_mpesa_deposit', {
+        p_phone: params.phone,
+        p_amount_kes: params.amountKes,
+        p_idempotency_key: params.idempotencyKey,
+      });
+      if (!error && data) {
+        const resObj = data as { receipt?: string; balanceAfter?: number };
+        return {
+          receipt: resObj.receipt || fallbackReceipt,
+          balanceAfter: typeof resObj.balanceAfter === 'number' ? resObj.balanceAfter : undefined,
+        };
+      }
+    }
+  }
+
+  return { receipt: fallbackReceipt };
+}
+
+app.post('/api/payments/mpesa/stk-push', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  const normalizedPhone = normalizeKenyanPhoneServerless(String(req.body?.phone || ''));
+  if (!normalizedPhone) {
+    res.status(400).json({
+      error: 'Enter a valid Kenyan M-PESA phone number (e.g. 0712345678 or 254712345678).',
+    });
+    return;
+  }
+
+  const amountKes = Math.round(Number(req.body?.amountKes));
+  if (!Number.isFinite(amountKes) || amountKes < MPESA_MIN_DEPOSIT_KES || amountKes > MPESA_MAX_DEPOSIT_KES) {
+    res.status(400).json({
+      error: `Deposit amount must be between KSh ${MPESA_MIN_DEPOSIT_KES} and KSh ${MPESA_MAX_DEPOSIT_KES.toLocaleString()}.`,
+    });
+    return;
+  }
+
+  const idempotencyKey =
+    String(req.body?.idempotencyKey || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64) || `STK-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+
+  const cfg = getServerlessDarajaConfig();
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || process.env['VERCEL_URL'] || '')
+    .split(',')[0]
+    .trim();
+  const originUrl =
+    (process.env['APP_URL'] || '').trim() ||
+    (reqHost ? `https://${reqHost.replace(/^https?:\/\//, '')}` : 'https://localhost');
+
+  const environment: 'SANDBOX' | 'PRODUCTION' = cfg.hasCreds && cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
+  let checkoutRequestId = `ws_CO_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  let merchantRequestId = `MR_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  let customerMessage = 'Enter your M-PESA PIN below to confirm your deposit.';
+  let darajaSent = false;
+
+  if (cfg.hasCreds) {
+    try {
+      const darajaRes = await sendServerlessDarajaStkPush({
+        phone: normalizedPhone,
+        amountKes,
+        accountRef: `AVX-${identity.uid.slice(0, 6).toUpperCase()}`,
+        originUrl,
+      });
+      checkoutRequestId = darajaRes.CheckoutRequestID;
+      merchantRequestId = darajaRes.MerchantRequestID;
+      customerMessage = darajaRes.CustomerMessage;
+      darajaSent = true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to send Safaricom M-PESA STK Push.';
+      if (cfg.isProd) {
+        res.status(502).json({ error: msg });
+        return;
+      }
+      // In sandbox mode, fall through gracefully if Daraja sandbox is temporarily unreachable
+      console.error('Vercel Daraja sandbox STK call fell back:', msg);
+    }
+  }
+
+  // Persist PENDING deposit in Supabase when service role is configured
+  if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+    const sbAdmin = createSupabaseForRequest();
+    if (sbAdmin) {
+      await sbAdmin
+        .from('mpesa_deposits')
+        .insert({
+          user_id: identity.uid,
+          idempotency_key: idempotencyKey,
+          phone: normalizedPhone,
+          amount_kes: amountKes,
+          checkout_request_id: checkoutRequestId,
+          merchant_request_id: merchantRequestId,
+          status: 'PENDING',
+          result_desc: darajaSent ? 'STK Push sent to handset.' : 'Awaiting sandbox confirmation.',
+        })
+        .then(() => undefined, () => undefined);
+    }
+  }
+
+  const basePayload = {
+    checkoutRequestId,
+    uid: identity.uid,
+    phone: normalizedPhone,
+    amountKes,
+    idempotencyKey,
+  };
+
+  res.status(201).json({
+    transaction: {
+      id: Date.now(),
+      idempotencyKey,
+      provider: 'MPESA_DARAJA',
+      environment,
+      phone: normalizedPhone,
+      amountKes,
+      currency: 'KES',
+      checkoutRequestId,
+      merchantRequestId,
+      status: 'PENDING',
+      accountCreditType: 'SANDBOX_CASH',
+      createdAt: new Date().toISOString(),
+    },
+    mode: environment,
+    darajaSent,
+    statusToken: signMpesaPayload(basePayload),
+    sandboxConfirmSignature: !darajaSent ? signMpesaPayload({ ...basePayload, resultCode: 0 }) : undefined,
+    sandboxCancelSignature: !darajaSent ? signMpesaPayload({ ...basePayload, resultCode: 1032 }) : undefined,
+    customerMessage,
+  });
+});
+
+app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  const checkoutRequestId = String(req.params.checkoutRequestId || '').trim();
+  const statusToken = String(req.query['token'] || '').trim();
+  const verifiedMeta = statusToken ? verifyMpesaPayload(statusToken) : null;
+
+  if (verifiedMeta && (verifiedMeta.uid !== identity.uid || verifiedMeta.checkoutRequestId !== checkoutRequestId)) {
+    res.status(403).json({ error: 'Forbidden: Transaction does not belong to current user.' });
+    return;
+  }
+
+  // 1. Check Supabase deposit row first
+  if (isSupabaseEnabled) {
+    const sb = createSupabaseForRequest(identity.accessToken);
+    if (sb) {
+      const { data: row } = await sb
+        .from('mpesa_deposits')
+        .select('*')
+        .eq('checkout_request_id', checkoutRequestId)
+        .eq('user_id', identity.uid)
+        .maybeSingle();
+
+      if (row && row.status !== 'PENDING') {
+        res.json({
+          status: row.status,
+          transaction: {
+            checkoutRequestId: row.checkout_request_id,
+            merchantRequestId: row.merchant_request_id,
+            amountKes: Number(row.amount_kes),
+            phone: row.phone,
+            mpesaReceipt: row.mpesa_receipt,
+            status: row.status,
+          },
+          resultDesc: row.result_desc || undefined,
+        });
+        return;
+      }
+    }
+  }
+
+  // 2. Actively query Safaricom Daraja STK Push Query API if configured
+  const queryRes = await queryServerlessDarajaStatus(checkoutRequestId);
+  if (queryRes && queryRes.status === 'COMPLETED') {
+    const credited = verifiedMeta
+      ? await creditSupabaseDepositIdempotent({
+          uid: identity.uid,
+          accessToken: identity.accessToken,
+          checkoutRequestId,
+          phone: verifiedMeta.phone,
+          amountKes: verifiedMeta.amountKes,
+          idempotencyKey: verifiedMeta.idempotencyKey,
+        })
+      : { receipt: `MPX${crypto.randomBytes(4).toString('hex').toUpperCase()}` };
+
+    res.json({
+      status: 'COMPLETED',
+      transaction: {
+        checkoutRequestId,
+        amountKes: verifiedMeta?.amountKes ?? 0,
+        phone: verifiedMeta?.phone ?? '',
+        mpesaReceipt: credited.receipt,
+        status: 'COMPLETED',
+      },
+      sandboxCashBalance: credited.balanceAfter,
+      resultDesc: queryRes.resultDesc,
+    });
+    return;
+  }
+
+  if (queryRes && queryRes.status === 'FAILED') {
+    if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+      const sbAdmin = createSupabaseForRequest();
+      if (sbAdmin) {
+        await sbAdmin
+          .from('mpesa_deposits')
+          .update({ status: 'FAILED', result_desc: queryRes.resultDesc || 'Cancelled or failed.' })
+          .eq('checkout_request_id', checkoutRequestId)
+          .eq('status', 'PENDING');
+      }
+    }
+    res.json({
+      status: 'FAILED',
+      transaction: { checkoutRequestId, status: 'FAILED' },
+      resultDesc: queryRes.resultDesc,
+    });
+    return;
+  }
+
+  res.json({
+    status: 'PENDING',
+    transaction: { checkoutRequestId, status: 'PENDING' },
+    resultDesc: queryRes?.resultDesc || 'Waiting for M-PESA PIN confirmation on your phone...',
+  });
+});
+
+app.post('/api/payments/mpesa/callback', async (req, res) => {
+  try {
+    // Case A: Official Safaricom Daraja STK Webhook
+    if (req.body?.Body?.stkCallback?.CheckoutRequestID) {
+      const expectedSecret = (process.env['MPESA_CALLBACK_SECRET'] || '').trim();
+      if (expectedSecret) {
+        const providedToken = String(req.query['token'] || req.headers['x-callback-token'] || '');
+        const a = Buffer.from(providedToken);
+        const b = Buffer.from(expectedSecret);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          res.status(403).json({ error: 'Invalid callback token.' });
+          return;
+        }
+      }
+
+      const cb = req.body.Body.stkCallback;
+      const checkoutRequestId = String(cb.CheckoutRequestID);
+      const resultCode = Number(cb.ResultCode);
+      const resultDesc = String(cb.ResultDesc || '');
+      const items: { Name: string; Value: unknown }[] = cb.CallbackMetadata?.Item || [];
+      const receiptItem = items.find((i) => i.Name === 'MpesaReceiptNumber');
+      const phoneItem = items.find((i) => i.Name === 'PhoneNumber');
+      const amountItem = items.find((i) => i.Name === 'Amount');
+      const mpesaReceipt = receiptItem ? String(receiptItem.Value) : undefined;
+
+      if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+        const sbAdmin = createSupabaseForRequest();
+        if (sbAdmin) {
+          if (resultCode === 0) {
+            await creditSupabaseDepositIdempotent({
+              uid: '',
+              checkoutRequestId,
+              phone: phoneItem ? String(phoneItem.Value) : '',
+              amountKes: amountItem ? Number(amountItem.Value) : 0,
+              idempotencyKey: checkoutRequestId,
+              mpesaReceipt,
+            });
+          } else {
+            await sbAdmin
+              .from('mpesa_deposits')
+              .update({
+                status: 'FAILED',
+                result_desc: resultDesc || 'Request cancelled by user.',
+              })
+              .eq('checkout_request_id', checkoutRequestId)
+              .eq('status', 'PENDING');
+          }
+        }
+      }
+
+      res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+      return;
+    }
+
+    // Case B: Signed Sandbox Handset Callback
+    const { checkoutRequestId, resultCode, signature } = req.body as {
+      checkoutRequestId?: string;
+      resultCode?: number;
+      signature?: string;
+    };
+
+    if (!checkoutRequestId || typeof resultCode !== 'number' || !signature) {
+      res.status(400).json({ error: 'Invalid callback payload.' });
+      return;
+    }
+
+    const verified = verifyMpesaPayload(signature);
+    if (!verified || verified.checkoutRequestId !== checkoutRequestId || verified.resultCode !== resultCode) {
+      res.status(403).json({ error: 'Invalid or expired callback signature.' });
+      return;
+    }
+
+    const identity = await resolveIdentity(req);
+    if (resultCode === 0) {
+      const credited = await creditSupabaseDepositIdempotent({
+        uid: verified.uid,
+        accessToken: identity?.accessToken,
+        checkoutRequestId: verified.checkoutRequestId,
+        phone: verified.phone,
+        amountKes: verified.amountKes,
+        idempotencyKey: verified.idempotencyKey,
+      });
+
+      res.json({
+        alreadyProcessed: false,
+        transaction: {
+          checkoutRequestId: verified.checkoutRequestId,
+          phone: verified.phone,
+          amountKes: verified.amountKes,
+          status: 'COMPLETED',
+          mpesaReceipt: credited.receipt,
+          resultCode: 0,
+          resultDesc: 'The service request is processed successfully.',
+        },
+        sandboxCashBalance: credited.balanceAfter,
+      });
+      return;
+    }
+
+    if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+      const sbAdmin = createSupabaseForRequest();
+      if (sbAdmin) {
+        await sbAdmin
+          .from('mpesa_deposits')
+          .update({ status: 'FAILED', result_desc: 'Request cancelled by user.' })
+          .eq('checkout_request_id', verified.checkoutRequestId)
+          .eq('status', 'PENDING');
+      }
+    }
+
+    res.json({
+      alreadyProcessed: false,
+      transaction: {
+        checkoutRequestId: verified.checkoutRequestId,
+        phone: verified.phone,
+        amountKes: verified.amountKes,
+        status: 'FAILED',
+        mpesaReceipt: null,
+        resultCode,
+        resultDesc: 'Request cancelled by user.',
+      },
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : 'Callback reconciliation failed.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/payments/withdraw', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  const normalizedPhone = normalizeKenyanPhoneServerless(String(req.body?.phone || ''));
+  if (!normalizedPhone) {
+    res.status(400).json({
+      error: 'Enter a valid Kenyan M-PESA phone number (e.g. 0712345678).',
+    });
+    return;
+  }
+
+  const amountKes = Math.round(Number(req.body?.amountKes));
+  if (!Number.isFinite(amountKes) || amountKes < MPESA_MIN_WITHDRAW_KES || amountKes > MPESA_MAX_WITHDRAW_KES) {
+    res.status(400).json({
+      error: `Withdrawal amount must be between KSh ${MPESA_MIN_WITHDRAW_KES.toLocaleString()} and KSh ${MPESA_MAX_WITHDRAW_KES.toLocaleString()}.`,
+    });
+    return;
+  }
+
+  if (isSupabaseEnabled && identity.accessToken) {
+    const sb = createSupabaseForRequest(identity.accessToken);
+    if (sb) {
+      const { data, error } = await sb.rpc('request_real_withdrawal', {
+        p_phone: normalizedPhone,
+        p_amount_kes: amountKes,
+      });
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      res.status(201).json({ withdrawal: data });
+      return;
+    }
+  }
+
+  res.status(400).json({
+    error: 'Insufficient Real balance for this withdrawal.',
+  });
+});
+
+app.get('/api/payments/history', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  let payments: unknown[] = [];
+  let withdrawals: unknown[] = [];
+  if (isSupabaseEnabled) {
+    const sb = createSupabaseForRequest(identity.accessToken);
+    if (sb) {
+      const [depRes, wdRes] = await Promise.all([
+        sb.from('mpesa_deposits').select('*').eq('user_id', identity.uid).order('created_at', { ascending: false }).limit(50),
+        sb
+          .from('withdrawal_requests')
+          .select('id, reference_code, phone, gross_amount_kes, processing_window, status, created_at')
+          .eq('user_id', identity.uid)
+          .order('created_at', { ascending: false })
+          .limit(30),
+      ]);
+      if (Array.isArray(depRes.data)) payments = depRes.data;
+      if (Array.isArray(wdRes.data)) withdrawals = wdRes.data;
+    }
+  }
+
+  res.json({ payments, withdrawals });
+});
+
+// =========================================================================
 // AI ODD ANALYZER
 // =========================================================================
 app.post('/api/ai/predict-next-odd', async (_req, res) => {

@@ -38,6 +38,7 @@ import {
 } from './src/middleware/auth.ts';
 import { aviatorEngine } from './src/server/aviatorEngine.ts';
 import {
+  checkMpesaTransactionStatus,
   createMpesaStkPush,
   processMpesaCallback,
   verifySandboxCallbackSignature,
@@ -894,6 +895,10 @@ async function startServer() {
         String(req.body?.idempotencyKey || '').trim() ||
         `STK-${user.id}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      const reqProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const originUrl = reqHost ? `${reqProto}://${reqHost}` : undefined;
+
       const result = await createMpesaStkPush({
         userId: user.id,
         uid: user.uid,
@@ -901,6 +906,7 @@ async function startServer() {
         phone,
         amountKes,
         idempotencyKey,
+        originUrl,
       });
 
       res.status(201).json(result);
@@ -910,11 +916,45 @@ async function startServer() {
     }
   });
 
+  app.get('/api/payments/mpesa/status/:checkoutRequestId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const user = await getOrCreateUser({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+      });
+      const checkoutRequestId = String(req.params.checkoutRequestId || '').trim();
+      if (!checkoutRequestId) {
+        res.status(400).json({ error: 'CheckoutRequestID is required.' });
+        return;
+      }
+      const status = await checkMpesaTransactionStatus({
+        userId: user.id,
+        checkoutRequestId,
+      });
+      res.json(status);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Unable to check payment status.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
   // Official Daraja Callback OR Signed Sandbox Callback endpoint
   app.post('/api/payments/mpesa/callback', async (req, res) => {
     try {
       // Case A: Official Safaricom Daraja STK Callback format
       if (req.body?.Body?.stkCallback?.CheckoutRequestID) {
+        const expectedSecret = (process.env['MPESA_CALLBACK_SECRET'] || '').trim();
+        if (expectedSecret) {
+          const providedToken = String(req.query['token'] || req.headers['x-callback-token'] || '');
+          const a = Buffer.from(providedToken);
+          const b = Buffer.from(expectedSecret);
+          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            res.status(403).json({ error: 'Invalid callback token.' });
+            return;
+          }
+        }
         const cb = req.body.Body.stkCallback;
         const items: { Name: string; Value: unknown }[] = cb.CallbackMetadata?.Item || [];
         const receiptItem = items.find((i) => i.Name === 'MpesaReceiptNumber');
