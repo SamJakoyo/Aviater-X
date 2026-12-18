@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { X, Mail, Lock, User, Phone, Loader2, AlertCircle } from 'lucide-react';
-import { loginWithEmail, registerWithEmail, signInWithGoogle } from '../lib/firebase.ts';
+import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, Eye, EyeOff } from 'lucide-react';
+import { loginWithEmail, registerWithEmail } from '../lib/firebase.ts';
 import type { UserProfile } from '../types.ts';
 
 interface AuthModalProps {
@@ -13,10 +13,10 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
@@ -55,33 +55,6 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
       setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleGoogle = async () => {
-    setError(null);
-    setGoogleLoading(true);
-    try {
-      await signInWithGoogle();
-      await onAuthenticated();
-      onClose();
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-blocked' || code === 'auth/popup-closed-by-user') {
-        setError(
-          'Google sign-in popup was blocked or closed. You can sign in right above with your email and password.',
-        );
-      } else if (code === 'auth/unauthorized-domain' || code === 'auth/operation-not-allowed') {
-        setError(
-          'Google popup sign-in is unavailable in this preview window. Please use Email & Password above to sign in immediately.',
-        );
-      } else {
-        setError(
-          'Could not complete Google sign-in here. Please use Email & Password above instead.',
-        );
-      }
-    } finally {
-      setGoogleLoading(false);
     }
   };
 
@@ -200,14 +173,22 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               <div className="relative">
                 <Lock className="w-4 h-4 text-[#9299A6] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="At least 6 characters"
-                  className="w-full pl-9 pr-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-lg text-sm text-white focus:outline-none focus:border-[#F12E3B]"
+                  className="w-full pl-9 pr-10 py-2.5 bg-[#080A10] border border-white/15 rounded-lg text-sm text-white focus:outline-none focus:border-[#F12E3B]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#9299A6] hover:text-white cursor-pointer"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
@@ -251,43 +232,6 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               )}
             </p>
           </form>
-
-          <div className="flex items-center gap-3 text-[11px] text-[#9299A6]">
-            <div className="flex-1 h-px bg-white/10" />
-            <span>OR</span>
-            <div className="flex-1 h-px bg-white/10" />
-          </div>
-
-          <button
-            type="button"
-            disabled={googleLoading}
-            onClick={handleGoogle}
-            className="w-full py-2.5 rounded-lg bg-[#080A10] hover:bg-white/5 border border-white/15 text-sm font-medium text-white transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
-          >
-            {googleLoading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="#EA4335"
-                  d="M12 5.04c1.9 0 3.62.66 4.96 1.94l3.72-3.72C18.42 1.19 15.48 0 12 0 7.31 0 3.25 2.69 1.28 6.61l4.33 3.36C6.64 6.99 9.1 5.04 12 5.04z"
-                />
-                <path
-                  fill="#4285F4"
-                  d="M23.49 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.45c-.28 1.49-1.12 2.75-2.38 3.6l3.7 2.87c2.16-1.99 3.72-4.93 3.72-8.68z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.61 14.03a7.17 7.17 0 0 1 0-4.06L1.28 6.61a12 12 0 0 0 0 10.78l4.33-3.36z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.7-2.87c-1.08.72-2.46 1.15-4.25 1.15-2.9 0-5.36-1.95-6.39-4.64l-4.33 3.36C3.25 21.31 7.31 24 12 24z"
-                />
-              </svg>
-            )}
-            <span>Continue with Google</span>
-          </button>
         </div>
       </div>
     </div>

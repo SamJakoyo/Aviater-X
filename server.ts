@@ -325,7 +325,17 @@ async function startServer() {
       }
 
       const [found] = await db.select().from(users).where(eq(users.email, email));
-      if (!found || !found.passwordHash || !verifyPassword(password, found.passwordHash)) {
+      if (!found) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+      if (!found.passwordHash) {
+        res.status(401).json({
+          error: 'No password is set for this email yet. Switch to Create Account to set your password.',
+        });
+        return;
+      }
+      if (!verifyPassword(password, found.passwordHash)) {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }

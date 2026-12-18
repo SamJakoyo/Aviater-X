@@ -332,7 +332,8 @@ async function fallbackRegisterStaticHost(params: {
     throw new Error('An account with this email already exists. Please sign in.');
   }
 
-  // Try Firebase Auth first so real Firebase credentials are created whenever enabled
+  // Try creating Firebase credentials when available, but do NOT block registration if a
+  // Google-only Firebase account already exists for this email without a password.
   let uid = `web_${Math.random().toString(36).slice(2, 14)}`;
   let token = `static_${uid}`;
   try {
@@ -344,13 +345,11 @@ async function fallbackRegisterStaticHost(params: {
     token = await cred.user.getIdToken();
   } catch (fbErr: unknown) {
     const code = (fbErr as { code?: string })?.code || '';
-    if (code === 'auth/email-already-in-use') {
-      throw new Error('An account with this email already exists. Please sign in.');
-    }
     if (code === 'auth/weak-password') {
       throw new Error('Password must be at least 6 characters.');
     }
-    // If Email/Password provider isn't enabled or domain isn't whitelisted, continue with local PBKDF2 account
+    // For auth/email-already-in-use (e.g. Google-only account with no password),
+    // auth/operation-not-allowed, or auth/unauthorized-domain, proceed with local PBKDF2 account.
   }
 
   const { salt, hash } = await hashPasswordClient(params.password);
@@ -381,22 +380,34 @@ async function fallbackLoginStaticHost(params: {
   const accounts = readStaticAccounts();
   const stored = accounts[email];
 
-  // Try Firebase Auth first
+  // 1. Check verified PBKDF2 account first so users who registered via email/password always sign in cleanly
+  if (stored) {
+    const { hash } = await hashPasswordClient(params.password, stored.passwordSalt);
+    if (hash === stored.passwordHash) {
+      const token = `static_${stored.user.uid}`;
+      try {
+        localStorage.setItem(STATIC_SESSION_KEY, email);
+      } catch {
+        // Ignore
+      }
+      setSessionToken(token);
+      return { token, user: stored.user };
+    }
+    throw new Error('Invalid email or password.');
+  }
+
+  // 2. Fallback to Firebase Auth email/password if created on another device
   try {
     const cred = await signInWithEmailAndPassword(auth, email, params.password);
     const token = await cred.user.getIdToken();
-    const profile =
-      stored?.user ??
-      buildFallbackProfile({
-        uid: cred.user.uid,
-        email,
-        displayName: cred.user.displayName || undefined,
-      });
-    if (!stored) {
-      const { salt, hash } = await hashPasswordClient(params.password);
-      accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
-      writeStaticAccounts(accounts);
-    }
+    const profile = buildFallbackProfile({
+      uid: cred.user.uid,
+      email,
+      displayName: cred.user.displayName || undefined,
+    });
+    const { salt, hash } = await hashPasswordClient(params.password);
+    accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
+    writeStaticAccounts(accounts);
     try {
       localStorage.setItem(STATIC_SESSION_KEY, email);
     } catch {
@@ -404,32 +415,9 @@ async function fallbackLoginStaticHost(params: {
     }
     setSessionToken(token);
     return { token, user: profile };
-  } catch (fbErr: unknown) {
-    const code = (fbErr as { code?: string })?.code || '';
-    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-      if (!stored) {
-        throw new Error('Invalid email or password.');
-      }
-    }
-  }
-
-  if (!stored) {
-    throw new Error('Invalid email or password.');
-  }
-
-  const { hash } = await hashPasswordClient(params.password, stored.passwordSalt);
-  if (hash !== stored.passwordHash) {
-    throw new Error('Invalid email or password.');
-  }
-
-  const token = `static_${stored.user.uid}`;
-  try {
-    localStorage.setItem(STATIC_SESSION_KEY, email);
   } catch {
-    // Ignore
+    throw new Error('Invalid email or password.');
   }
-  setSessionToken(token);
-  return { token, user: stored.user };
 }
 
 async function postAuthJson(
