@@ -2,13 +2,17 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   ChevronDown,
+  FileText,
   Gift,
   LogIn,
   Play,
+  Scale,
   ShieldCheck,
   Smartphone,
   Wallet,
+  X,
 } from 'lucide-react';
+import { PLATFORM_RULES, WEBSITE_TERMS_SECTIONS } from '../lib/termsAndRules.ts';
 import type {
   AnalyticsSummary,
   AviatorSnapshot,
@@ -46,6 +50,7 @@ export default function LandingPage({
   onSignIn,
 }: LandingPageProps) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [termsOpen, setTermsOpen] = useState(false);
 
   return (
     <div className="min-h-screen bg-[#070912] text-white overflow-x-hidden">
@@ -229,7 +234,59 @@ export default function LandingPage({
         </div>
       </section>
 
-      {/* 3. PLATFORM HIGHLIGHTS & FAQ */}
+      {/* 3. RULES & REGULATIONS */}
+      <section
+        id="rules-and-regulations"
+        className="border-b border-white/10 bg-[#0B0F1A]"
+      >
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-16 space-y-8">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div className="space-y-2 max-w-2xl">
+              <div className="flex items-center gap-2 text-xs font-bold tracking-[0.14em] uppercase text-[#F12E3B]">
+                <Scale className="w-4 h-4" />
+                <span>Official Platform Guidelines</span>
+              </div>
+              <h2 className="font-display font-bold text-2xl sm:text-3xl text-white">
+                Rules &amp; Regulations
+              </h2>
+              <p className="text-sm text-[#9299A6] leading-relaxed">
+                All players on AVIATOR X agree to follow these fair-play, payment, and responsible gaming rules.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTermsOpen(true)}
+              className="self-start md:self-auto px-4 py-2.5 rounded-lg bg-[#121626] hover:bg-[#192038] border border-white/15 text-xs font-semibold text-white flex items-center gap-2 transition-colors cursor-pointer shrink-0"
+            >
+              <FileText className="w-4 h-4 text-[#F12E3B]" />
+              <span>Read Terms &amp; Conditions</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {PLATFORM_RULES.map((rule) => (
+              <div
+                key={rule.number}
+                className="p-5 rounded-xl bg-[#121626] border border-white/10 hover:border-white/20 transition-colors space-y-2.5"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-xs font-bold text-[#F12E3B] bg-[#F12E3B]/15 border border-[#F12E3B]/30 px-2 py-0.5 rounded">
+                    {rule.number}
+                  </span>
+                  <h3 className="font-semibold text-sm sm:text-base text-white">
+                    {rule.title}
+                  </h3>
+                </div>
+                <p className="text-xs sm:text-sm text-[#9299A6] leading-relaxed">
+                  {rule.summary}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* 4. PLATFORM HIGHLIGHTS & FAQ */}
       <section className="max-w-[1440px] mx-auto px-4 sm:px-6 py-16 grid grid-cols-1 lg:grid-cols-2 gap-10">
         <div className="space-y-6">
           <div className="space-y-2">
@@ -306,6 +363,16 @@ export default function LandingPage({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-6 text-xs text-[#9299A6]">
+            <a href="#rules-and-regulations" className="hover:text-white cursor-pointer">
+              Rules &amp; Regulations
+            </a>
+            <button
+              type="button"
+              onClick={() => setTermsOpen(true)}
+              className="hover:text-white cursor-pointer"
+            >
+              Terms &amp; Conditions
+            </button>
             <button type="button" onClick={() => onNavigate('promotions')} className="hover:text-white cursor-pointer">
               Promotions
             </button>
@@ -318,6 +385,46 @@ export default function LandingPage({
           </div>
         </div>
       </footer>
+
+      {termsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85">
+          <div className="w-full max-w-lg max-h-[82vh] bg-[#111522] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#F12E3B]" />
+                <h3 className="font-display font-bold text-base text-white">
+                  Website Terms &amp; Conditions
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTermsOpen(false)}
+                className="p-1.5 text-[#9299A6] hover:text-white rounded-lg cursor-pointer"
+                aria-label="Close Terms and Conditions"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto space-y-4 text-xs sm:text-sm text-[#C5CAD3] leading-relaxed">
+              {WEBSITE_TERMS_SECTIONS.map((sec) => (
+                <div key={sec.heading} className="space-y-1">
+                  <div className="font-semibold text-white">{sec.heading}</div>
+                  <p className="text-[#9299A6]">{sec.body}</p>
+                </div>
+              ))}
+            </div>
+            <div className="px-6 py-4 border-t border-white/10 flex justify-end bg-[#0C101B]">
+              <button
+                type="button"
+                onClick={() => setTermsOpen(false)}
+                className="px-5 py-2 rounded-lg bg-[#F12E3B] hover:brightness-110 text-xs font-bold text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

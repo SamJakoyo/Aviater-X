@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
+import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, CheckCircle2, Eye, EyeOff, FileText } from 'lucide-react';
 import {
   loginWithEmail,
   registerWithEmail,
   requestPasswordReset,
   resendConfirmationEmail,
 } from '../lib/firebase.ts';
+import { WEBSITE_TERMS_SECTIONS } from '../lib/termsAndRules.ts';
 import type { UserProfile } from '../types.ts';
 
 interface AuthModalProps {
@@ -26,6 +27,9 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
   const [error, setError] = useState<string | null>(null);
   const [needsPasswordSetup, setNeedsPasswordSetup] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [termsHighlight, setTermsHighlight] = useState(false);
+  const [showTerms, setShowTerms] = useState(false);
 
   if (!open) return null;
 
@@ -36,12 +40,18 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
   const handleActivateLegacyPassword = async () => {
     setError(null);
     setInfo(null);
+    if (!acceptedTerms) {
+      setTermsHighlight(true);
+      setError('Please accept the Website Terms & Conditions and confirm you are 18+ to continue.');
+      return;
+    }
     setLoading(true);
     try {
       const result = await registerWithEmail({
         email: email.trim().toLowerCase(),
         password,
       });
+      localStorage.setItem('avx_terms_accepted_at', new Date().toISOString());
       setNeedsPasswordSetup(false);
       await onAuthenticated(result.user);
       setPassword('');
@@ -96,6 +106,13 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
       return;
     }
 
+    if (!acceptedTerms) {
+      setTermsHighlight(true);
+      setError('Please accept the Website Terms & Conditions and confirm you are 18+ to continue.');
+      return;
+    }
+
+    setTermsHighlight(false);
     setLoading(true);
     try {
       const result =
@@ -110,6 +127,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               email: trimmedEmail,
               password,
             });
+      localStorage.setItem('avx_terms_accepted_at', new Date().toISOString());
       await onAuthenticated(result.user);
       setPassword('');
       onClose();
@@ -321,6 +339,42 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               </div>
             )}
 
+            {mode !== 'reset' && (
+              <div
+                className={`p-3 rounded-lg bg-[#080A10] border transition-colors ${
+                  termsHighlight && !acceptedTerms
+                    ? 'border-[#F12E3B]'
+                    : 'border-white/10'
+                }`}
+              >
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={acceptedTerms}
+                    onChange={(e) => {
+                      setAcceptedTerms(e.target.checked);
+                      if (e.target.checked) setTermsHighlight(false);
+                    }}
+                    className="mt-0.5 h-4 w-4 rounded border-white/25 bg-[#111522] accent-[#F12E3B] cursor-pointer shrink-0"
+                  />
+                  <span className="text-xs text-[#C5CAD3] leading-relaxed">
+                    I confirm I am 18+ and accept the{' '}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setShowTerms(true);
+                      }}
+                      className="text-white font-semibold underline hover:text-[#F12E3B] cursor-pointer"
+                    >
+                      Website Terms &amp; Conditions
+                    </button>{' '}
+                    and Platform Rules &amp; Regulations.
+                  </span>
+                </label>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={loading}
@@ -372,6 +426,57 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
           </form>
         </div>
       </div>
+
+      {showTerms && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85">
+          <div className="w-full max-w-lg max-h-[82vh] bg-[#111522] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#F12E3B]" />
+                <h3 className="font-display font-bold text-base text-white">
+                  Website Terms &amp; Conditions
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTerms(false)}
+                className="p-1.5 text-[#9299A6] hover:text-white rounded-lg cursor-pointer"
+                aria-label="Close Terms and Conditions"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto space-y-4 text-xs sm:text-sm text-[#C5CAD3] leading-relaxed">
+              {WEBSITE_TERMS_SECTIONS.map((sec) => (
+                <div key={sec.heading} className="space-y-1">
+                  <div className="font-semibold text-white">{sec.heading}</div>
+                  <p className="text-[#9299A6]">{sec.body}</p>
+                </div>
+              ))}
+            </div>
+            <div className="px-6 py-4 border-t border-white/10 flex items-center justify-end gap-3 bg-[#0C101B]">
+              <button
+                type="button"
+                onClick={() => setShowTerms(false)}
+                className="px-4 py-2 rounded-lg border border-white/15 text-xs font-semibold text-[#C5CAD3] hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAcceptedTerms(true);
+                  setTermsHighlight(false);
+                  setShowTerms(false);
+                }}
+                className="px-5 py-2 rounded-lg bg-[#F12E3B] hover:brightness-110 text-xs font-bold text-white cursor-pointer"
+              >
+                Accept Terms &amp; Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
