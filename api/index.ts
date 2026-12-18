@@ -8,16 +8,20 @@ const OWNER_ADMIN_EMAIL = 'samjakoyo26@gmail.com';
 const SESSION_COOKIE_NAME = 'avx_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-const SESSION_SECRET =
+const ACCOUNT_COOKIE_NAME = 'avx_acct';
+const ACCOUNT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const SERVER_SECRET_SEED =
   process.env['SESSION_SECRET'] ||
-  (process.env['SUPABASE_SERVICE_ROLE_KEY'] || process.env['VERCEL_PROJECT_ID']
-    ? crypto
-        .createHash('sha256')
-        .update(
-          `avx-vercel-session:${process.env['SUPABASE_SERVICE_ROLE_KEY'] || ''}:${process.env['VERCEL_PROJECT_ID'] || ''}`,
-        )
-        .digest('hex')
-    : crypto.randomBytes(32).toString('hex'));
+  process.env['SUPABASE_SERVICE_ROLE_KEY'] ||
+  process.env['MPESA_CONSUMER_SECRET'] ||
+  process.env['MPESA_PASSKEY'] ||
+  process.env['GEMINI_API_KEY'] ||
+  '';
+
+const SESSION_SECRET = SERVER_SECRET_SEED
+  ? crypto.createHash('sha256').update(`avx-vercel-session-v2:${SERVER_SECRET_SEED}`).digest('hex')
+  : crypto.randomBytes(32).toString('hex');
 
 // Resolve Supabase configuration from whichever env var naming convention is set in Vercel
 const SUPABASE_URL = (
@@ -128,29 +132,92 @@ function verifySessionToken(token: string): VerifiedIdentity | null {
   }
 }
 
+interface ServerlessAccountRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  phone: string | null;
+  salt: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+const serverlessAccounts = new Map<string, ServerlessAccountRecord>();
+
+function hashServerPassword(password: string, existingSalt?: string): { salt: string; hash: string } {
+  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyServerPassword(password: string, salt: string, storedHash: string): boolean {
+  try {
+    const { hash } = hashServerPassword(password, salt);
+    const a = Buffer.from(hash, 'hex');
+    const b = Buffer.from(storedHash, 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function signAccountEnvelope(rec: ServerlessAccountRecord): string {
+  const encoded = Buffer.from(JSON.stringify(rec), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(`acct:${encoded}`).digest('base64url');
+  return `avxa.${encoded}.${sig}`;
+}
+
+function verifyAccountEnvelope(token: string): ServerlessAccountRecord | null {
+  if (!token || !token.startsWith('avxa.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`acct:${encoded}`).digest('base64url');
+  try {
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as ServerlessAccountRecord;
+    if (!parsed.uid || !parsed.email || !parsed.salt || !parsed.passwordHash) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function setSessionCookie(res: Response, token: string): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
-  res.setHeader(
+  res.append(
     'Set-Cookie',
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`,
   );
 }
 
+function setAccountCookie(res: Response, rec: ServerlessAccountRecord): void {
+  const maxAgeSec = Math.floor(ACCOUNT_TTL_MS / 1000);
+  const signed = signAccountEnvelope(rec);
+  res.append(
+    'Set-Cookie',
+    `${ACCOUNT_COOKIE_NAME}=${encodeURIComponent(signed)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`,
+  );
+}
+
 function clearSessionCookie(res: Response): void {
-  res.setHeader(
+  res.append(
     'Set-Cookie',
     `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`,
   );
 }
 
-function readSessionCookie(req: Request): string | null {
+function readNamedCookie(req: Request, name: string): string | null {
   const raw = req.headers.cookie;
   if (!raw) return null;
   for (const part of raw.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
-    if (key === SESSION_COOKIE_NAME) {
+    if (key === name) {
       try {
         return decodeURIComponent(part.slice(idx + 1).trim());
       } catch {
@@ -159,6 +226,15 @@ function readSessionCookie(req: Request): string | null {
     }
   }
   return null;
+}
+
+function readSessionCookie(req: Request): string | null {
+  return readNamedCookie(req, SESSION_COOKIE_NAME);
+}
+
+function readAccountCookie(req: Request): ServerlessAccountRecord | null {
+  const raw = readNamedCookie(req, ACCOUNT_COOKIE_NAME);
+  return raw ? verifyAccountEnvelope(raw) : null;
 }
 
 function passesCsrfCheck(req: Request): boolean {
@@ -710,14 +786,68 @@ app.post('/api/auth/register', async (req, res) => {
         res.status(201).json({ token: data.idToken || sessionTok, user });
         return;
       }
-      // Note: Do NOT hard-fail with 409 on EMAIL_EXISTS because legacy Google-only Firebase accounts
-      // have no password linked — fall back to client PBKDF2 account check/setup so users aren't locked out.
+      // If Firebase has PASSWORD_LOGIN_DISABLED or EMAIL_EXISTS (Google-only account),
+      // proceed directly to server-verified scrypt account registration below.
     } catch {
-      // Allow client fallback
+      // Proceed to server-verified scrypt registration
     }
   }
 
-  res.status(404).setHeader('X-Aviator-Fallback', 'client').json({ fallbackToClient: true });
+  // Server-verified scrypt account registration with signed HttpOnly cookies & Bearer token
+  const existingMem = serverlessAccounts.get(email);
+  const existingCookie = readAccountCookie(req);
+  const existingRecord = existingMem || (existingCookie?.email === email ? existingCookie : null);
+  if (existingRecord) {
+    if (!verifyServerPassword(password, existingRecord.salt, existingRecord.passwordHash)) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      return;
+    }
+    const user = {
+      ...buildDefaultUserProfile({
+        uid: existingRecord.uid,
+        email,
+        name: existingRecord.displayName,
+        source: 'session',
+      }),
+      phone: existingRecord.phone,
+    };
+    const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+    setSessionCookie(res, sessionTok);
+    setAccountCookie(res, existingRecord);
+    res.status(200).json({ token: sessionTok, user });
+    return;
+  }
+
+  const { salt, hash } = hashServerPassword(password);
+  const uid = `usr_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 20)}`;
+  const newRecord: ServerlessAccountRecord = {
+    uid,
+    email,
+    displayName: displayName || email.split('@')[0] || 'Pilot',
+    phone,
+    salt,
+    passwordHash: hash,
+    createdAt: new Date().toISOString(),
+  };
+  if (serverlessAccounts.size > 500) {
+    const oldestKey = serverlessAccounts.keys().next().value;
+    if (oldestKey) serverlessAccounts.delete(oldestKey);
+  }
+  serverlessAccounts.set(email, newRecord);
+
+  const user = {
+    ...buildDefaultUserProfile({
+      uid: newRecord.uid,
+      email: newRecord.email,
+      name: newRecord.displayName,
+      source: 'session',
+    }),
+    phone: newRecord.phone,
+  };
+  const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+  setSessionCookie(res, sessionTok);
+  setAccountCookie(res, newRecord);
+  res.status(201).json({ token: sessionTok, user });
 });
 
 app.post('/api/auth/login', async (req, res) => {
@@ -779,11 +909,42 @@ app.post('/api/auth/login', async (req, res) => {
         return;
       }
     } catch {
-      // Fall through to client fallback signal
+      // Fall through to server-verified scrypt check
     }
   }
 
-  res.status(404).setHeader('X-Aviator-Fallback', 'client').json({ fallbackToClient: true });
+  // Server-verified scrypt login (checks warm memory store or HMAC-signed HttpOnly avx_acct cookie)
+  const memRec = serverlessAccounts.get(email);
+  const cookieRec = readAccountCookie(req);
+  const record = memRec || (cookieRec?.email === email ? cookieRec : null);
+
+  if (!record) {
+    res.status(401).json({
+      error: 'Click "Activate Password & Sign In" below to activate your server session for this account.',
+      needsPasswordSetup: true,
+    });
+    return;
+  }
+
+  if (!verifyServerPassword(password, record.salt, record.passwordHash)) {
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+
+  serverlessAccounts.set(email, record);
+  const user = {
+    ...buildDefaultUserProfile({
+      uid: record.uid,
+      email: record.email,
+      name: record.displayName,
+      source: 'session',
+    }),
+    phone: record.phone,
+  };
+  const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+  setSessionCookie(res, sessionTok);
+  setAccountCookie(res, record);
+  res.json({ token: sessionTok, user });
 });
 
 app.post('/api/auth/firebase-login', async (req, res) => {

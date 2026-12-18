@@ -627,10 +627,18 @@ export async function loginWithEmail(params: {
       if (msg.toLowerCase().includes('email not confirmed')) {
         throw sbErr;
       }
-      // Otherwise check if an existing verified account was created via Firebase Auth or local PBKDF2 prior to Supabase setup
+      // Otherwise try server /api/auth/login so the user gets a real server-verified session token
       try {
-        return await fallbackLoginStaticHost({ email, password: params.password });
-      } catch {
+        return await postAuthJson(
+          '/api/auth/login',
+          { email, password: params.password },
+          'Sign in failed. Please check your credentials.',
+          () => fallbackLoginStaticHost({ email, password: params.password }),
+        );
+      } catch (srvErr) {
+        if ((srvErr as { needsPasswordSetup?: boolean })?.needsPasswordSetup) {
+          throw srvErr;
+        }
         throw sbErr;
       }
     }
