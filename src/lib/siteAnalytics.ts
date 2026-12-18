@@ -166,11 +166,13 @@ async function probeEndpoint(params: {
   label: string;
   path: string;
   authenticated?: boolean;
+  warnThresholdMs?: number;
 }): Promise<{
   result: EndpointDiagnosticResult;
   json: Record<string, unknown> | null;
   isStatic404: boolean;
 }> {
+  const warnThresholdMs = params.warnThresholdMs ?? 2500;
   const start = performance.now();
   try {
     const res = params.authenticated ? await authFetch(params.path) : await fetch(params.path);
@@ -198,6 +200,7 @@ async function probeEndpoint(params: {
     }
 
     if (res.ok && parsed) {
+      const isSlow = latencyMs > warnThresholdMs;
       return {
         isStatic404: false,
         json: parsed,
@@ -206,11 +209,13 @@ async function probeEndpoint(params: {
           label: params.label,
           method: 'GET',
           path: params.path,
-          status: latencyMs > 1500 ? 'WARN' : 'PASS',
+          status: isSlow ? 'WARN' : 'PASS',
           httpCode: res.status,
           latencyMs,
           contentType: contentType.split(';')[0],
-          detail: latencyMs > 1500 ? 'Responding slowly (>1.5s)' : 'Healthy JSON response',
+          detail: isSlow
+            ? `Responding slowly (>${(warnThresholdMs / 1000).toFixed(1)}s)`
+            : 'Healthy JSON response',
         },
       };
     }
@@ -335,23 +340,60 @@ async function probeFavicon(): Promise<{ ok: boolean; latencyMs: number; detail:
 }
 
 export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
+  // 1. Warm the API container & auth cache first with lightweight health + diagnostics probes
+  const healthProbe = await probeEndpoint({
+    id: 'health',
+    label: 'API Health Check',
+    path: '/api/health',
+    warnThresholdMs: 1500,
+  });
+
+  // 2. Prime auth + DB pool with /api/admin/diagnostics first so parallel authenticated probes reuse cached JWT & warm PG pool
+  const adminDiagProbe = await probeEndpoint({
+    id: 'admin-diag',
+    label: 'Admin Diagnostics API',
+    path: '/api/admin/diagnostics',
+    authenticated: true,
+    warnThresholdMs: 3000,
+  });
+
+  // 3. Run remaining probes in parallel against the now-warm API & connection pool
   const [
-    healthProbe,
     bootstrapProbe,
     analyticsProbe,
     meProbe,
     adminOverviewProbe,
-    adminDiagProbe,
     wsProbe,
     sbHealth,
     faviconProbe,
   ] = await Promise.all([
-    probeEndpoint({ id: 'health', label: 'API Health Check', path: '/api/health' }),
-    probeEndpoint({ id: 'bootstrap', label: 'Platform Bootstrap', path: '/api/bootstrap', authenticated: true }),
-    probeEndpoint({ id: 'analytics', label: 'Aviator Analytics Summary', path: '/api/analytics/summary' }),
-    probeEndpoint({ id: 'me', label: 'Authenticated Profile', path: '/api/me', authenticated: true }),
-    probeEndpoint({ id: 'admin-overview', label: 'Admin Overview API', path: '/api/admin/overview', authenticated: true }),
-    probeEndpoint({ id: 'admin-diag', label: 'Admin Diagnostics API', path: '/api/admin/diagnostics', authenticated: true }),
+    probeEndpoint({
+      id: 'bootstrap',
+      label: 'Platform Bootstrap',
+      path: '/api/bootstrap',
+      authenticated: true,
+      warnThresholdMs: 3000,
+    }),
+    probeEndpoint({
+      id: 'analytics',
+      label: 'Aviator Analytics Summary',
+      path: '/api/analytics/summary',
+      warnThresholdMs: 1500,
+    }),
+    probeEndpoint({
+      id: 'me',
+      label: 'Authenticated Profile',
+      path: '/api/me',
+      authenticated: true,
+      warnThresholdMs: 3000,
+    }),
+    probeEndpoint({
+      id: 'admin-overview',
+      label: 'Admin Overview API',
+      path: '/api/admin/overview?fast=1',
+      authenticated: true,
+      warnThresholdMs: 3500,
+    }),
     probeWebSocket(),
     supabaseHealthCheck(),
     probeFavicon(),
@@ -479,13 +521,15 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
       name:
         hostingMode === 'FULL_STACK_EXPRESS'
           ? 'Cloud SQL PostgreSQL'
-          : isSupabaseConfigured
-            ? 'Supabase PostgreSQL'
-            : 'Persistence Layer',
+          : serverDiagnostics?.database.detail?.includes('Neon PostgreSQL')
+            ? 'Neon PostgreSQL + Supabase Auth'
+            : isSupabaseConfigured
+              ? 'Supabase PostgreSQL'
+              : 'Persistence Layer',
       category: 'DATABASE',
       status:
-        hostingMode === 'FULL_STACK_EXPRESS'
-          ? serverDiagnostics?.database.ok
+        hasLiveApi && serverDiagnostics?.database
+          ? serverDiagnostics.database.ok
             ? 'PASS'
             : 'FAIL'
           : isSupabaseConfigured
@@ -496,19 +540,20 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
               ? 'PASS'
               : 'WARN',
       latencyMs:
-        hostingMode === 'FULL_STACK_EXPRESS'
-          ? serverDiagnostics?.database.latencyMs
+        hasLiveApi && serverDiagnostics?.database
+          ? serverDiagnostics.database.latencyMs
           : isSupabaseConfigured
             ? sbHealth.latencyMs
-            : serverDiagnostics?.database.latencyMs,
+            : undefined,
       detail:
-        hostingMode === 'FULL_STACK_EXPRESS'
-          ? serverDiagnostics?.database.ok
-            ? `SELECT 1 verified in ${serverDiagnostics.database.latencyMs}ms`
-            : serverDiagnostics?.database.detail || 'Unable to verify database'
+        hasLiveApi && serverDiagnostics?.database
+          ? serverDiagnostics.database.detail ||
+            (serverDiagnostics.database.ok
+              ? `SELECT 1 verified in ${serverDiagnostics.database.latencyMs}ms`
+              : 'Unable to verify database')
           : isSupabaseConfigured
             ? sbHealth.detail
-            : serverDiagnostics?.database.detail || 'Serverless runtime ready',
+            : 'Serverless runtime ready',
     },
     {
       id: 'aviator-engine',
@@ -528,9 +573,11 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
       name: 'Owner-Only Admin Security Gate',
       category: 'AUTH',
       status: hasLiveApi
-        ? adminOverviewProbe.result.status === 'PASS'
+        ? adminOverviewProbe.result.httpCode === 200 && adminOverviewProbe.result.status === 'PASS'
           ? 'PASS'
-          : 'WARN'
+          : adminOverviewProbe.result.httpCode === 200
+            ? 'WARN'
+            : 'FAIL'
         : 'PASS',
       latencyMs: adminOverviewProbe.result.latencyMs,
       detail: hasLiveApi

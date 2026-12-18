@@ -381,7 +381,7 @@ export default function AdminControlCenter({
     };
   };
 
-  const fetchOverview = async (silent = false) => {
+  const fetchOverview = async (silent = false, forceSync = false) => {
     if (!isOwnerAdmin(user)) {
       setError('Administrator authorization required.');
       setLoading(false);
@@ -392,7 +392,7 @@ export default function AdminControlCenter({
     setSyncing(true);
     setError(null);
     try {
-      const res = await authFetch('/api/admin/overview');
+      const res = await authFetch(forceSync ? '/api/admin/overview?sync=1' : '/api/admin/overview');
       const { parsed: json, rawText } = await parseJsonSafe<AdminOverviewData & { error?: unknown }>(res);
       const token = getSessionToken();
       const isLocalVerifiedOwnerSession =
@@ -496,8 +496,16 @@ export default function AdminControlCenter({
   };
 
   useEffect(() => {
-    void fetchOverview();
-    void runCheckup();
+    let active = true;
+    void (async () => {
+      await fetchOverview();
+      if (active) {
+        await runCheckup();
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [user?.email, user?.uid]);
 
   useEffect(() => {
@@ -993,7 +1001,7 @@ export default function AdminControlCenter({
               <button
                 type="button"
                 disabled={syncing}
-                onClick={() => void fetchOverview(true)}
+                onClick={() => void fetchOverview(true, true)}
                 className="px-3.5 py-1.5 bg-[#141720] hover:bg-[#1A1F2C] border border-white/10 rounded-md text-xs text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />

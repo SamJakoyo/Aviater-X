@@ -150,6 +150,7 @@ const ARCHITECTURE_MODE: 'SUPABASE_AUTH_NEON_DB' | 'POSTGRES_ONLY' | 'SUPABASE_O
 let pgPoolInstance: Pool | null = null;
 let pgSchemaReadyPromise: Promise<boolean> | null = null;
 let lastPgErrorMessage: string | null = null;
+let lastSupabaseAuthSyncAt = 0;
 
 function getPgPool(): Pool | null {
   if (!isPostgresEnabled) return null;
@@ -686,15 +687,60 @@ async function verifyFirebaseIdTokenViaRest(idToken: string): Promise<VerifiedId
   }
 }
 
+// Short-TTL in-memory cache for verified Supabase/Firebase Bearer tokens (45s, strictly honoring JWT exp)
+const verifiedJwtCache = new Map<string, { identity: VerifiedIdentity; expiresAt: number }>();
+
+function getJwtExpMs(token: string): number {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return Date.now() + 45_000;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: number };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {
+    // Ignore decode failure
+  }
+  return Date.now() + 45_000;
+}
+
+function getCachedVerifiedIdentity(token: string): VerifiedIdentity | null {
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = verifiedJwtCache.get(hash);
+  if (!cached) return null;
+  if (Date.now() >= cached.expiresAt) {
+    verifiedJwtCache.delete(hash);
+    return null;
+  }
+  return cached.identity;
+}
+
+function setCachedVerifiedIdentity(token: string, identity: VerifiedIdentity): void {
+  const jwtExpMs = getJwtExpMs(token);
+  const ttlCapMs = Date.now() + 45_000;
+  const expiresAt = Math.min(jwtExpMs - 5_000, ttlCapMs);
+  if (expiresAt <= Date.now()) return;
+  if (verifiedJwtCache.size >= 500) {
+    const oldestKey = verifiedJwtCache.keys().next().value;
+    if (oldestKey) verifiedJwtCache.delete(oldestKey);
+  }
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  verifiedJwtCache.set(hash, { identity, expiresAt });
+}
+
 async function resolveIdentity(req: Request): Promise<VerifiedIdentity | null> {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
     if (token) {
-      // 1. Signed avx.* session token
+      // 1. Signed avx.* session token (local HMAC verification — instant)
       if (token.startsWith('avx.')) {
         return verifySessionToken(token);
       }
+
+      // 1b. Check short-TTL verified JWT cache (eliminates repeated cross-region auth calls)
+      const cached = getCachedVerifiedIdentity(token);
+      if (cached) return cached;
 
       // 2. Supabase JWT verification
       if (isSupabaseEnabled) {
@@ -704,7 +750,7 @@ async function resolveIdentity(req: Request): Promise<VerifiedIdentity | null> {
             const { data, error } = await sb.auth.getUser(token);
             if (!error && data.user?.email) {
               const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
-              return {
+              const verified: VerifiedIdentity = {
                 uid: data.user.id,
                 email: data.user.email.trim().toLowerCase(),
                 name:
@@ -714,6 +760,8 @@ async function resolveIdentity(req: Request): Promise<VerifiedIdentity | null> {
                 source: 'supabase',
                 accessToken: token,
               };
+              setCachedVerifiedIdentity(token, verified);
+              return verified;
             }
           } catch {
             // Fall through to Firebase ID token verification
@@ -723,7 +771,10 @@ async function resolveIdentity(req: Request): Promise<VerifiedIdentity | null> {
 
       // 3. Firebase ID token verification via Google Identity Toolkit
       const fbUser = await verifyFirebaseIdTokenViaRest(token);
-      if (fbUser) return fbUser;
+      if (fbUser) {
+        setCachedVerifiedIdentity(token, fbUser);
+        return fbUser;
+      }
     }
   }
 
@@ -987,14 +1038,24 @@ app.get('/api/bootstrap', async (req, res) => {
     if (usePostgresPrimary) {
       const pool = await ensurePgTables();
       if (pool) {
-        await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
-        const pRes = await pool
+        // SELECT first (1 roundtrip for existing users); only upsert if row doesn't exist yet
+        let pRes = await pool
           .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
             identity.uid,
             identity.email.toLowerCase(),
           ])
           .catch(() => null);
-        const row = pRes?.rows?.[0];
+        let row = pRes?.rows?.[0];
+        if (!row) {
+          await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+          pRes = await pool
+            .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+              identity.uid,
+              identity.email.toLowerCase(),
+            ])
+            .catch(() => null);
+          row = pRes?.rows?.[0];
+        }
         if (row && userProfile) {
           walletAuthoritative = true;
           userProfile = {
@@ -1752,14 +1813,38 @@ app.get('/api/me', async (req, res) => {
   if (usePostgresPrimary) {
     const pool = await ensurePgTables();
     if (pool) {
-      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
-      const pRes = await pool
-        .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
-          identity.uid,
-          identity.email.toLowerCase(),
-        ])
-        .catch(() => null);
-      const row = pRes?.rows?.[0];
+      // Run user profile + deposits + withdrawals concurrently in 1 roundtrip!
+      const [pResInitial, depResInitial, wdResInitial] = await Promise.all([
+        pool
+          .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+            identity.uid,
+            identity.email.toLowerCase(),
+          ])
+          .catch(() => null),
+        pool
+          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
+            identity.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
+            identity.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+      ]);
+
+      let row = pResInitial?.rows?.[0];
+      if (!row) {
+        await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+        const retryRes = await pool
+          .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+            identity.uid,
+            identity.email.toLowerCase(),
+          ])
+          .catch(() => null);
+        row = retryRes?.rows?.[0];
+      }
+
       if (row) {
         userProfile = {
           ...userProfile,
@@ -1776,17 +1861,23 @@ app.get('/api/me', async (req, res) => {
           createdAt: new Date(row.created_at).toISOString(),
         };
       }
+
+      const canonicalChanged = userProfile.uid !== identity.uid;
       const [depRes, wdRes, refUsersRes] = await Promise.all([
-        pool
-          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
-            userProfile.uid,
-          ])
-          .catch(() => ({ rows: [] })),
-        pool
-          .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
-            userProfile.uid,
-          ])
-          .catch(() => ({ rows: [] })),
+        canonicalChanged
+          ? pool
+              .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
+                userProfile.uid,
+              ])
+              .catch(() => ({ rows: [] }))
+          : Promise.resolve(depResInitial),
+        canonicalChanged
+          ? pool
+              .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
+                userProfile.uid,
+              ])
+              .catch(() => ({ rows: [] }))
+          : Promise.resolve(wdResInitial),
         pool
           .query(
             `SELECT u.uid, u.email, u.display_name, u.created_at,
@@ -3764,65 +3855,31 @@ app.get('/api/admin/overview', async (req, res) => {
       postgresConnected = true;
       dataSource = isSupabaseEnabled ? 'supabaseAuth+neonPostgres' : 'postgresDatabase';
 
-      // When Supabase Auth is enabled alongside Neon, sync Supabase Auth users into Neon avx_users
-      if (isSupabaseEnabled) {
-        const sbAdmin = createSupabaseAdminClient();
-        if (sbAdmin) {
-          try {
-            const { data: authList, error: authListErr } = await sbAdmin.auth.admin.listUsers({
-              page: 1,
-              perPage: 1000,
-            });
-            if (!authListErr) {
-              supabaseAuthConnected = true;
-              if (authList?.users && Array.isArray(authList.users)) {
-                for (const au of authList.users) {
-                  const email = String(au.email || '').trim().toLowerCase();
-                  if (!email) continue;
-                  const meta = (au.user_metadata || {}) as Record<string, unknown>;
-                  const displayName =
-                    (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
-                    (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
-                    email.split('@')[0] ||
-                    'Pilot';
-                  const phone =
-                    (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
-                  const rawRef =
-                    typeof meta.referred_by_code === 'string'
-                      ? meta.referred_by_code.trim().toUpperCase()
-                      : '';
-                  const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
-                  await pgUpsertUser({
-                    uid: au.id,
-                    email,
-                    displayName,
-                    phone,
-                    referredByCode,
-                    createdAt: au.created_at || null,
-                  });
-                }
-              }
-            }
-          } catch {
-            // Supabase Auth listUsers optional; Neon queries still proceed cleanly
-          }
-        } else {
-          supabaseAuthConnected = Boolean(SUPABASE_URL.startsWith('https://') && SUPABASE_ANON_KEY.length >= 20);
-        }
-      }
+      const sbAdmin = isSupabaseEnabled ? createSupabaseAdminClient() : null;
+      const nowMs = Date.now();
+      const shouldSyncAuthUsers =
+        Boolean(sbAdmin) &&
+        req.query['fast'] !== '1' &&
+        (req.query['sync'] === '1' || nowMs - lastSupabaseAuthSyncAt > 60_000);
 
-      const [uRes, dRes, wRes, aRes] = await Promise.all([
+      // Run all Neon queries + optional Supabase Auth user list IN PARALLEL (1 roundtrip!)
+      const [uRes, dRes, wRes, aRes, authListRes] = await Promise.all([
         pool.query('SELECT * FROM avx_users ORDER BY created_at DESC LIMIT 1000').catch(() => ({ rows: [] })),
         pool.query('SELECT * FROM avx_mpesa_deposits ORDER BY created_at DESC LIMIT 500').catch(() => ({ rows: [] })),
         pool.query('SELECT * FROM avx_withdrawals ORDER BY created_at DESC LIMIT 200').catch(() => ({ rows: [] })),
         pool.query('SELECT * FROM avx_audit_logs ORDER BY created_at DESC LIMIT 100').catch(() => ({ rows: [] })),
+        shouldSyncAuthUsers && sbAdmin
+          ? sbAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 }).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       const seenUids = new Set<string>();
+      const seenEmails = new Set<string>();
       for (const row of uRes.rows) {
         const uid = String(row.uid);
-        seenUids.add(uid);
         const email = String(row.email || '').toLowerCase();
+        seenUids.add(uid);
+        if (email) seenEmails.add(email);
         usersList.push({
           id: stableNumericId(uid),
           uid,
@@ -3847,38 +3904,73 @@ app.get('/api/admin/overview', async (req, res) => {
         });
       }
 
-      // Also check if legacy public.profiles / mpesa_deposits exist in the same Postgres database
-      const sbProfRes = await pool
-        .query('SELECT * FROM public.profiles ORDER BY created_at DESC LIMIT 1000')
-        .catch(() => null);
-      if (sbProfRes && Array.isArray(sbProfRes.rows)) {
-        for (const row of sbProfRes.rows) {
-          const uid = String(row.id);
-          if (seenUids.has(uid)) continue;
-          seenUids.add(uid);
-          const email = String(row.email || '').toLowerCase();
-          usersList.push({
-            id: stableNumericId(uid),
-            uid,
-            email,
-            displayName: String(row.display_name || email.split('@')[0] || 'Pilot'),
-            phone: (row.phone as string | null) ?? null,
-            avatarUrl: (row.avatar_url as string | null) ?? null,
-            role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
-            status: String(row.status || 'ACTIVE'),
-            ageVerified: Boolean(row.age_verified ?? true),
-            dateOfBirth: null,
-            kycStatus: String(row.kyc_status || 'UNVERIFIED'),
-            jurisdiction: String(row.jurisdiction || 'KE'),
-            referralCode: String(row.referral_code || `AVX-${uid.slice(0, 6).toUpperCase()}`),
-            referredByCode: (row.referred_by_code as string | null) ?? null,
-            demoBalance: Number(row.demo_balance ?? 10000),
-            sandboxCashBalance: Number(row.real_balance ?? 0),
-            promoCreditBalance: Number(row.promo_credit_balance ?? 0),
-            expiredPromoBalance: Number(row.expired_promo_balance ?? 0),
-            preferences: {},
-            createdAt: new Date(row.created_at).toISOString(),
+      if (isSupabaseEnabled) {
+        if (authListRes && !authListRes.error) {
+          supabaseAuthConnected = true;
+          lastSupabaseAuthSyncAt = Date.now();
+          const authUsers = Array.isArray(authListRes.data?.users) ? authListRes.data.users : [];
+          const missingAuthUsers = authUsers.filter((au) => {
+            const email = String(au.email || '').trim().toLowerCase();
+            return email && !seenUids.has(au.id) && !seenEmails.has(email);
           });
+          if (missingAuthUsers.length > 0) {
+            await Promise.all(
+              missingAuthUsers.map(async (au) => {
+                const email = String(au.email || '').trim().toLowerCase();
+                const meta = (au.user_metadata || {}) as Record<string, unknown>;
+                const displayName =
+                  (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+                  (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+                  email.split('@')[0] ||
+                  'Pilot';
+                const phone =
+                  (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
+                const rawRef =
+                  typeof meta.referred_by_code === 'string'
+                    ? meta.referred_by_code.trim().toUpperCase()
+                    : '';
+                const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
+                const suffix = au.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+                const referralCode = `AVX-${suffix}`;
+                const createdAt = au.created_at || new Date().toISOString();
+                await pgUpsertUser({
+                  uid: au.id,
+                  email,
+                  displayName,
+                  phone,
+                  referredByCode,
+                  createdAt,
+                });
+                seenUids.add(au.id);
+                seenEmails.add(email);
+                usersList.push({
+                  id: stableNumericId(au.id),
+                  uid: au.id,
+                  email,
+                  displayName,
+                  phone,
+                  avatarUrl: null,
+                  role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+                  status: 'ACTIVE',
+                  ageVerified: true,
+                  dateOfBirth: null,
+                  kycStatus: 'UNVERIFIED',
+                  jurisdiction: 'KE',
+                  referralCode,
+                  referredByCode: referredByCode === referralCode ? null : referredByCode,
+                  demoBalance: 10000,
+                  sandboxCashBalance: 0,
+                  promoCreditBalance: 0,
+                  expiredPromoBalance: 0,
+                  preferences: {},
+                  createdAt,
+                });
+              }),
+            );
+            usersList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          }
+        } else {
+          supabaseAuthConnected = Boolean(SUPABASE_URL.startsWith('https://') && SUPABASE_ANON_KEY.length >= 20);
         }
       }
 
@@ -3909,42 +4001,6 @@ app.get('/api/admin/overview', async (req, res) => {
           accountCreditType: 'SANDBOX_CASH',
           createdAt: new Date(d.created_at).toISOString(),
         });
-      }
-
-      const sbDepRes = await pool
-        .query('SELECT * FROM public.mpesa_deposits ORDER BY created_at DESC LIMIT 500')
-        .catch(() => null);
-      if (sbDepRes && Array.isArray(sbDepRes.rows)) {
-        const seenChk = new Set(paymentsList.map((p) => String(p.checkoutRequestId || '')));
-        for (const d of sbDepRes.rows) {
-          const chk = String(d.checkout_request_id || '');
-          if (chk && seenChk.has(chk)) continue;
-          const uid = d.user_id ? String(d.user_id) : '';
-          const owner = uid ? userByUid.get(uid) : undefined;
-          if (String(d.status || '').toUpperCase() === 'COMPLETED' && uid) {
-            depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
-          }
-          paymentsList.push({
-            id: Number(d.id),
-            userUid: uid || undefined,
-            userName: owner?.displayName,
-            userEmail: owner?.email,
-            idempotencyKey: String(d.idempotency_key),
-            provider: 'MPESA',
-            environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
-            phone: String(d.phone),
-            amountKes: Number(d.amount_kes),
-            currency: 'KES',
-            checkoutRequestId: chk,
-            merchantRequestId: String(d.merchant_request_id || ''),
-            mpesaReceipt: d.mpesa_receipt ? String(d.mpesa_receipt) : null,
-            resultCode: d.status === 'COMPLETED' ? 0 : null,
-            resultDesc: d.result_desc ? String(d.result_desc) : null,
-            status: String(d.status || 'PENDING'),
-            accountCreditType: 'SANDBOX_CASH',
-            createdAt: new Date(d.created_at).toISOString(),
-          });
-        }
       }
 
       withdrawalsList = wRes.rows.map((w) => {
@@ -5051,10 +5107,13 @@ app.get('/api/admin/diagnostics', async (req, res) => {
 
   if (usePostgresPrimary) {
     const dbStart = Date.now();
+    const hadReadySchema = Boolean(pgSchemaReadyPromise);
     const pool = await ensurePgTables();
     if (pool) {
       try {
-        await pool.query('SELECT 1');
+        if (hadReadySchema) {
+          await pool.query('SELECT 1');
+        }
         dbLatencyMs = Date.now() - dbStart;
         dbOk = true;
         dbDetail = isSupabaseEnabled
