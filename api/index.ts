@@ -4512,10 +4512,26 @@ app.patch('/api/admin/users/:id', async (req, res) => {
 
   const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
   const targetEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const { status, kycStatus, role } = req.body as {
+  const {
+    status,
+    kycStatus,
+    role,
+    displayName,
+    phone,
+    demoBalance,
+    sandboxCashBalance,
+    realBalance,
+    referredByCode,
+  } = req.body as {
     status?: string;
     kycStatus?: string;
     role?: string;
+    displayName?: string;
+    phone?: string | null;
+    demoBalance?: number | string;
+    sandboxCashBalance?: number | string;
+    realBalance?: number | string;
+    referredByCode?: string | null;
   };
 
   const allowedStatuses = new Set(['ACTIVE', 'SUSPENDED', 'SELF_EXCLUDED']);
@@ -4535,9 +4551,62 @@ app.patch('/api/admin/users/:id', async (req, res) => {
   if (kycStatus && allowedKyc.has(kycStatus)) updates.kyc_status = kycStatus;
   if (role && allowedRoles.has(role)) updates.role = role;
 
+  if (typeof displayName === 'string') {
+    const cleanName = displayName.trim().slice(0, 80);
+    if (cleanName.length >= 1) {
+      updates.display_name = cleanName;
+    }
+  }
+
+  if (phone !== undefined) {
+    const cleanPhone = typeof phone === 'string' ? phone.trim().slice(0, 24) : '';
+    updates.phone = cleanPhone || null;
+  }
+
+  if (demoBalance !== undefined && demoBalance !== '') {
+    const parsedDemo = Number(demoBalance);
+    if (!Number.isFinite(parsedDemo) || parsedDemo < 0 || parsedDemo > 100000000) {
+      res.status(400).json({ error: 'Demo balance must be between 0 and 100,000,000 KES.' });
+      return;
+    }
+    updates.demo_balance = Number(parsedDemo.toFixed(2));
+  }
+
+  const rawReal = sandboxCashBalance !== undefined ? sandboxCashBalance : realBalance;
+  if (rawReal !== undefined && rawReal !== '') {
+    const parsedReal = Number(rawReal);
+    if (!Number.isFinite(parsedReal) || parsedReal < 0 || parsedReal > 100000000) {
+      res.status(400).json({ error: 'Real balance must be between 0 and 100,000,000 KES.' });
+      return;
+    }
+    updates.real_balance = Number(parsedReal.toFixed(2));
+  }
+
+  if (referredByCode !== undefined) {
+    const cleanRef = typeof referredByCode === 'string' ? referredByCode.trim().toUpperCase() : '';
+    if (!cleanRef) {
+      updates.referred_by_code = null;
+    } else if (/^[A-Z0-9-]{4,24}$/.test(cleanRef)) {
+      updates.referred_by_code = cleanRef;
+    } else {
+      res.status(400).json({ error: 'Referral code must be 4–24 letters, numbers, or dashes.' });
+      return;
+    }
+  }
+
   if (Object.keys(updates).length <= 1) {
     res.status(400).json({ error: 'No valid user updates provided.' });
     return;
+  }
+
+  // Mirror edits to warm serverless memory if account exists there
+  if (targetEmail && serverlessAccounts.has(targetEmail)) {
+    const rec = serverlessAccounts.get(targetEmail)!;
+    if (typeof updates.display_name === 'string') rec.displayName = updates.display_name;
+    if (updates.phone !== undefined) rec.phone = updates.phone as string | null;
+    if (typeof updates.demo_balance === 'number') rec.demoBalance = updates.demo_balance;
+    if (typeof updates.real_balance === 'number') rec.realBalance = updates.real_balance;
+    if (updates.referred_by_code !== undefined) rec.referredByCode = updates.referred_by_code as string | null;
   }
 
   if (usePostgresPrimary) {
@@ -4545,28 +4614,49 @@ app.patch('/api/admin/users/:id', async (req, res) => {
     if (pool && (targetUid || targetEmail)) {
       const sets: string[] = ['updated_at = NOW()'];
       const vals: unknown[] = [];
-      if (updates.status) {
-        vals.push(updates.status);
-        sets.push(`status = $${vals.length}`);
+      const colMap: [string, string][] = [
+        ['display_name', 'display_name'],
+        ['phone', 'phone'],
+        ['status', 'status'],
+        ['kyc_status', 'kyc_status'],
+        ['role', 'role'],
+        ['demo_balance', 'demo_balance'],
+        ['real_balance', 'real_balance'],
+        ['referred_by_code', 'referred_by_code'],
+      ];
+      for (const [key, col] of colMap) {
+        if (Object.prototype.hasOwnProperty.call(updates, key)) {
+          vals.push(updates[key]);
+          sets.push(`${col} = $${vals.length}`);
+        }
       }
-      if (updates.kyc_status) {
-        vals.push(updates.kyc_status);
-        sets.push(`kyc_status = $${vals.length}`);
+      let whereClause = '';
+      if (targetUid && targetEmail) {
+        vals.push(targetUid, targetEmail);
+        whereClause = `uid = $${vals.length - 1} OR LOWER(email) = $${vals.length}`;
+      } else if (targetUid) {
+        vals.push(targetUid);
+        whereClause = `uid = $${vals.length}`;
+      } else {
+        vals.push(targetEmail);
+        whereClause = `LOWER(email) = $${vals.length}`;
       }
-      if (updates.role) {
-        vals.push(updates.role);
-        sets.push(`role = $${vals.length}`);
-      }
-      const whereClause = targetUid ? `uid = $${vals.length + 1}` : `LOWER(email) = $${vals.length + 1}`;
-      vals.push(targetUid || targetEmail);
       const upd = await pool
-        .query(`UPDATE avx_users SET ${sets.join(', ')} WHERE ${whereClause} RETURNING uid, email, status, kyc_status, role`, vals)
+        .query(
+          `UPDATE avx_users
+              SET ${sets.join(', ')}
+            WHERE ${whereClause}
+            RETURNING uid, email, display_name, phone, status, kyc_status, role, demo_balance, real_balance, referral_code, referred_by_code`,
+          vals,
+        )
         .catch(() => null);
       if (upd && upd.rows.length > 0) {
         recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'avx_users', String(upd.rows[0].uid));
         res.json({ ok: true, user: upd.rows[0] });
         return;
       }
+      res.status(404).json({ error: 'User not found in Neon database.' });
+      return;
     }
   } else if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();

@@ -23,6 +23,8 @@ import {
   XCircle,
   Copy,
   Share2,
+  Pencil,
+  X,
 } from 'lucide-react';
 import {
   authFetch,
@@ -219,6 +221,19 @@ export default function AdminControlCenter({
   const [hedgingFactorDraft, setHedgingFactorDraft] = useState<number>(3.0);
   const [maxPayoutCapDraft, setMaxPayoutCapDraft] = useState<string>('500000');
   const [savingHedging, setSavingHedging] = useState(false);
+
+  // Edit User modal state
+  const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editStatus, setEditStatus] = useState('ACTIVE');
+  const [editKycStatus, setEditKycStatus] = useState('VERIFIED');
+  const [editRole, setEditRole] = useState('USER');
+  const [editDemoBalance, setEditDemoBalance] = useState('10000');
+  const [editRealBalance, setEditRealBalance] = useState('0');
+  const [editReferredByCode, setEditReferredByCode] = useState('');
+  const [savingUserEdit, setSavingUserEdit] = useState(false);
+  const [editUserError, setEditUserError] = useState<string | null>(null);
 
   const buildFallbackOverview = async (): Promise<AdminOverviewData> => {
     const sbRecords = isSupabaseConfigured ? await supabaseLoadAdminRecords() : null;
@@ -506,21 +521,38 @@ export default function AdminControlCenter({
     setTimeout(() => setToast(null), 5000);
   };
 
-  const updateUser = async (target: UserProfile, patch: Record<string, unknown>) => {
+  const updateUser = async (
+    target: UserProfile,
+    patch: Record<string, unknown>,
+  ): Promise<{ ok: boolean; error?: string }> => {
     if (staticMode && isSupabaseConfigured) {
       const res = await supabaseAdminUpdateUser({
         uid: target.uid,
+        displayName: typeof patch.displayName === 'string' ? patch.displayName : undefined,
+        phone:
+          patch.phone === null || typeof patch.phone === 'string'
+            ? (patch.phone as string | null)
+            : undefined,
         status: typeof patch.status === 'string' ? patch.status : undefined,
         kycStatus: typeof patch.kycStatus === 'string' ? patch.kycStatus : undefined,
         role: typeof patch.role === 'string' ? patch.role : undefined,
+        demoBalance: typeof patch.demoBalance === 'number' ? patch.demoBalance : undefined,
+        sandboxCashBalance:
+          typeof patch.sandboxCashBalance === 'number' ? patch.sandboxCashBalance : undefined,
+        referredByCode:
+          patch.referredByCode === null || typeof patch.referredByCode === 'string'
+            ? (patch.referredByCode as string | null)
+            : undefined,
       });
       if (res.ok) {
         flash(`Updated ${target.email} successfully.`);
         await fetchOverview(true);
-      } else {
-        flash(res.error || 'Could not update user.');
+        await onGlobalRefresh();
+        return { ok: true };
       }
-      return;
+      const errMsg = res.error || 'Could not update user.';
+      flash(errMsg);
+      return { ok: false, error: errMsg };
     }
 
     const res = await authFetch(`/api/admin/users/${target.id}`, {
@@ -531,8 +563,76 @@ export default function AdminControlCenter({
     if (res.ok) {
       flash(`Updated ${target.email} & recorded audit log.`);
       await fetchOverview(true);
-    } else {
-      flash(extractErrorMessage(parsed?.error, 'Could not update user.'));
+      await onGlobalRefresh();
+      return { ok: true };
+    }
+    const errMsg = extractErrorMessage(parsed?.error, 'Could not update user.');
+    flash(errMsg);
+    return { ok: false, error: errMsg };
+  };
+
+  const openEditUser = (target: UserProfile) => {
+    setEditingUser(target);
+    setEditDisplayName(target.displayName || '');
+    setEditPhone(target.phone || '');
+    setEditStatus(target.status || 'ACTIVE');
+    setEditKycStatus(target.kycStatus || 'UNVERIFIED');
+    setEditRole(target.role || 'USER');
+    setEditDemoBalance(String(Number(target.demoBalance ?? 0).toFixed(2)));
+    setEditRealBalance(String(Number(target.sandboxCashBalance ?? 0).toFixed(2)));
+    setEditReferredByCode(target.referredByCode || '');
+    setEditUserError(null);
+  };
+
+  const saveUserEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setEditUserError(null);
+
+    const parsedDemo = Number(editDemoBalance);
+    const parsedReal = Number(editRealBalance);
+    if (!editDisplayName.trim()) {
+      setEditUserError('Display name cannot be empty.');
+      return;
+    }
+    if (!Number.isFinite(parsedDemo) || parsedDemo < 0) {
+      setEditUserError('Enter a valid non-negative Demo KES balance.');
+      return;
+    }
+    if (!Number.isFinite(parsedReal) || parsedReal < 0) {
+      setEditUserError('Enter a valid non-negative Real KES balance.');
+      return;
+    }
+
+    const cleanRef = editReferredByCode.trim().toUpperCase();
+    if (cleanRef && !/^[A-Z0-9-]{4,24}$/.test(cleanRef)) {
+      setEditUserError('Referred By Code must be 4–24 letters, numbers, or dashes (or leave blank).');
+      return;
+    }
+    if (cleanRef && cleanRef === editingUser.referralCode.toUpperCase()) {
+      setEditUserError('A user cannot be referred by their own referral code.');
+      return;
+    }
+
+    setSavingUserEdit(true);
+    try {
+      const result = await updateUser(editingUser, {
+        displayName: editDisplayName.trim(),
+        phone: editPhone.trim() || null,
+        status: editStatus,
+        kycStatus: editKycStatus,
+        role: editRole,
+        demoBalance: Number(parsedDemo.toFixed(2)),
+        sandboxCashBalance: Number(parsedReal.toFixed(2)),
+        referredByCode: cleanRef || null,
+      });
+      if (result.ok) {
+        setEditingUser(null);
+      } else {
+        setEditUserError(result.error || 'Could not save account changes.');
+      }
+    } finally {
+      setSavingUserEdit(false);
     }
   };
 
@@ -1908,6 +2008,14 @@ export default function AdminControlCenter({
                             <td className="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
                               <button
                                 type="button"
+                                onClick={() => openEditUser(u)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#F12E3B]/15 hover:bg-[#F12E3B]/25 border border-[#F12E3B]/30 text-white text-xs font-medium cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3 text-[#F12E3B]" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() =>
                                   void updateUser(u, {
                                     status: u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
@@ -2752,6 +2860,219 @@ export default function AdminControlCenter({
           )}
         </main>
       </div>
+
+      {/* Edit Registered Account Modal */}
+      {editingUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !savingUserEdit && setEditingUser(null)}
+        >
+          <div
+            className="w-full max-w-xl rounded-2xl bg-[#141720] border border-white/15 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="font-display font-bold text-lg text-white truncate">
+                  Edit Registered Account
+                </h2>
+                <div className="text-xs text-[#9299A6] truncate">
+                  {editingUser.email} · Code:{' '}
+                  <span className="font-mono text-white">{editingUser.referralCode}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingUserEdit}
+                onClick={() => setEditingUser(null)}
+                className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-[#9299A6] hover:text-white cursor-pointer"
+                aria-label="Close edit account modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={saveUserEdit} className="p-5 space-y-4 text-xs">
+              {editUserError && (
+                <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/35 text-red-200">
+                  {editUserError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <label className="space-y-1.5 block">
+                  <span className="text-[#9299A6] font-medium">Display Name</span>
+                  <input
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={editDisplayName}
+                    onChange={(e) => setEditDisplayName(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white focus:outline-none focus:border-[#F12E3B]"
+                  />
+                </label>
+
+                <label className="space-y-1.5 block">
+                  <span className="text-[#9299A6] font-medium">Phone Number</span>
+                  <input
+                    type="text"
+                    maxLength={24}
+                    placeholder="e.g. 0712345678"
+                    value={editPhone}
+                    onChange={(e) => setEditPhone(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white font-mono focus:outline-none focus:border-[#F12E3B]"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                <label className="space-y-1.5 block">
+                  <span className="text-[#9299A6] font-medium">Account Status</span>
+                  <select
+                    value={editStatus}
+                    onChange={(e) => setEditStatus(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white focus:outline-none focus:border-[#F12E3B]"
+                  >
+                    <option value="ACTIVE">ACTIVE</option>
+                    <option value="SUSPENDED">SUSPENDED</option>
+                    <option value="SELF_EXCLUDED">SELF_EXCLUDED</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5 block">
+                  <span className="text-[#9299A6] font-medium">KYC Status</span>
+                  <select
+                    value={editKycStatus}
+                    onChange={(e) => setEditKycStatus(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white focus:outline-none focus:border-[#F12E3B]"
+                  >
+                    <option value="VERIFIED">VERIFIED</option>
+                    <option value="PENDING">PENDING</option>
+                    <option value="UNVERIFIED">UNVERIFIED</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5 block">
+                  <span className="text-[#9299A6] font-medium">Role</span>
+                  <select
+                    value={editRole}
+                    onChange={(e) => setEditRole(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white focus:outline-none focus:border-[#F12E3B]"
+                  >
+                    <option value="USER">USER</option>
+                    <option value="SUPER_ADMIN">SUPER_ADMIN</option>
+                    <option value="FINANCE_ADMIN">FINANCE_ADMIN</option>
+                    <option value="GAME_ADMIN">GAME_ADMIN</option>
+                    <option value="SUPPORT_ADMIN">SUPPORT_ADMIN</option>
+                    <option value="MARKETING_ADMIN">MARKETING_ADMIN</option>
+                    <option value="ANALYTICS_ADMIN">ANALYTICS_ADMIN</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1.5">
+                  <label className="block space-y-1.5">
+                    <span className="text-[#9299A6] font-medium">Demo Balance (KES)</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="100000000"
+                      value={editDemoBalance}
+                      onChange={(e) => setEditDemoBalance(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white font-mono tabular-nums focus:outline-none focus:border-[#F12E3B]"
+                    />
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {[10000, 50000].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setEditDemoBalance(String(amt.toFixed(2)))}
+                        className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[10px] font-mono text-[#C5CAD3] cursor-pointer"
+                      >
+                        Set {amt.toLocaleString()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block space-y-1.5">
+                    <span className="text-[#28A909] font-medium">Real Balance (KES)</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="100000000"
+                      value={editRealBalance}
+                      onChange={(e) => setEditRealBalance(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-[#28A909]/35 text-white font-mono tabular-nums focus:outline-none focus:border-[#28A909]"
+                    />
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {[100, 500, 1000].map((add) => (
+                      <button
+                        key={add}
+                        type="button"
+                        onClick={() =>
+                          setEditRealBalance((prev) =>
+                            String(Math.max(0, (Number(prev) || 0) + add).toFixed(2)),
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-[#28A909]/15 hover:bg-[#28A909]/25 text-[10px] font-mono text-[#28A909] cursor-pointer"
+                      >
+                        +{add}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setEditRealBalance('0.00')}
+                      className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[10px] font-mono text-[#9299A6] cursor-pointer"
+                    >
+                      Zero
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <label className="space-y-1.5 block">
+                <span className="text-[#9299A6] font-medium">
+                  Referred By Code <span className="text-[#6B7280]">(optional — leave blank for Direct)</span>
+                </span>
+                <input
+                  type="text"
+                  maxLength={24}
+                  placeholder="e.g. AVX-2B0569"
+                  value={editReferredByCode}
+                  onChange={(e) => setEditReferredByCode(e.target.value.toUpperCase())}
+                  className="w-full px-3 py-2 rounded-lg bg-[#080A10] border border-white/10 text-white font-mono uppercase focus:outline-none focus:border-[#F12E3B]"
+                />
+              </label>
+
+              <div className="pt-2 border-t border-white/10 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={savingUserEdit}
+                  onClick={() => setEditingUser(null)}
+                  className="px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-[#C5CAD3] font-medium cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingUserEdit}
+                  className="px-4 py-2 rounded-lg bg-[#F12E3B] hover:bg-[#d82330] text-white font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {savingUserEdit && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{savingUserEdit ? 'Saving...' : 'Save Changes'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -761,11 +761,32 @@ export async function supabaseAdminUpdateWithdrawal(
 
 export async function supabaseAdminUpdateUser(params: {
   uid: string;
+  displayName?: string;
+  phone?: string | null;
   status?: string;
   kycStatus?: string;
   role?: string;
+  demoBalance?: number;
+  sandboxCashBalance?: number;
+  referredByCode?: string | null;
 }): Promise<{ ok: boolean; error?: string }> {
   if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const directPatch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (params.displayName !== undefined) directPatch.display_name = params.displayName;
+  if (params.phone !== undefined) directPatch.phone = params.phone;
+  if (params.status !== undefined) directPatch.status = params.status;
+  if (params.kycStatus !== undefined) directPatch.kyc_status = params.kycStatus;
+  if (params.role !== undefined) directPatch.role = params.role;
+  if (params.demoBalance !== undefined) directPatch.demo_balance = params.demoBalance;
+  if (params.sandboxCashBalance !== undefined) directPatch.real_balance = params.sandboxCashBalance;
+  if (params.referredByCode !== undefined) directPatch.referred_by_code = params.referredByCode;
+
+  const { error: directErr } = await supabase
+    .from('profiles')
+    .update(directPatch)
+    .eq('id', params.uid);
+  if (!directErr) return { ok: true };
+
   const { error } = await supabase.rpc('admin_update_user', {
     p_user_id: params.uid,
     p_status: params.status ?? null,

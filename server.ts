@@ -1968,11 +1968,28 @@ async function startServer() {
         return;
       }
       const targetId = Number(req.params.id);
-      const { status, kycStatus, role, uid } = req.body as {
+      const {
+        status,
+        kycStatus,
+        role,
+        uid,
+        displayName,
+        phone,
+        demoBalance,
+        sandboxCashBalance,
+        realBalance,
+        referredByCode,
+      } = req.body as {
         status?: string;
         kycStatus?: string;
         role?: string;
         uid?: string;
+        displayName?: string;
+        phone?: string | null;
+        demoBalance?: number | string;
+        sandboxCashBalance?: number | string;
+        realBalance?: number | string;
+        referredByCode?: string | null;
       };
       const updates: Partial<typeof users.$inferInsert> = {};
       if (status && ['ACTIVE', 'SUSPENDED', 'SELF_EXCLUDED'].includes(status)) {
@@ -1983,6 +2000,41 @@ async function startServer() {
       }
       if (role && admin.role === 'SUPER_ADMIN' && (ADMIN_ROLES.has(role) || role === 'USER')) {
         updates.role = role;
+      }
+      if (typeof displayName === 'string' && displayName.trim().length >= 1) {
+        updates.displayName = displayName.trim().slice(0, 80);
+      }
+      if (phone !== undefined) {
+        const cleanPhone = typeof phone === 'string' ? phone.trim().slice(0, 24) : '';
+        updates.phone = cleanPhone || null;
+      }
+      if (demoBalance !== undefined && demoBalance !== '') {
+        const parsedDemo = Number(demoBalance);
+        if (!Number.isFinite(parsedDemo) || parsedDemo < 0 || parsedDemo > 100000000) {
+          res.status(400).json({ error: 'Demo balance must be between 0 and 100,000,000 KES.' });
+          return;
+        }
+        updates.demoBalance = Number(parsedDemo.toFixed(2));
+      }
+      const rawReal = sandboxCashBalance !== undefined ? sandboxCashBalance : realBalance;
+      if (rawReal !== undefined && rawReal !== '') {
+        const parsedReal = Number(rawReal);
+        if (!Number.isFinite(parsedReal) || parsedReal < 0 || parsedReal > 100000000) {
+          res.status(400).json({ error: 'Real balance must be between 0 and 100,000,000 KES.' });
+          return;
+        }
+        updates.sandboxCashBalance = Number(parsedReal.toFixed(2));
+      }
+      if (referredByCode !== undefined) {
+        const cleanRef = typeof referredByCode === 'string' ? referredByCode.trim().toUpperCase() : '';
+        if (!cleanRef) {
+          updates.referredByCode = null;
+        } else if (/^[A-Z0-9-]{4,24}$/.test(cleanRef)) {
+          updates.referredByCode = cleanRef;
+        } else {
+          res.status(400).json({ error: 'Referral code must be 4–24 letters, numbers, or dashes.' });
+          return;
+        }
       }
 
       if (Object.keys(updates).length === 0) {
