@@ -80,6 +80,15 @@ interface AdminOverviewData {
   dataSource?: string;
   dataWarning?: string | null;
   mpesaEnv?: 'PRODUCTION' | 'SANDBOX';
+  configStatus?: {
+    hasSupabaseUrl: boolean;
+    hasSupabaseAnonKey: boolean;
+    hasSupabaseServiceKey: boolean;
+    serviceKeyPrefixedWithVite?: boolean;
+    hasPostgresUrl: boolean;
+    mpesaConfigured: boolean;
+    mpesaEnv: 'PRODUCTION' | 'SANDBOX';
+  };
   kpis: {
     totalUsers: number;
     activeUsers: number;
@@ -388,7 +397,50 @@ export default function AdminControlCenter({
         return;
       }
       setStaticMode(false);
-      setData(json);
+      let resolvedOverview: AdminOverviewData = json;
+
+      // If the serverless API has no DB env vars yet, merge client-side Supabase records when configured
+      if (json.dataSource === 'serverlessMemory' && isSupabaseConfigured) {
+        const sbClient = await supabaseLoadAdminRecords().catch(() => null);
+        if (sbClient && (sbClient.users.length > 0 || sbClient.payments.length > 0)) {
+          const completed = sbClient.payments.filter((p) => p.status === 'COMPLETED');
+          const pending = sbClient.payments.filter((p) => p.status === 'PENDING');
+          const failed = sbClient.payments.filter((p) => p.status === 'FAILED');
+          const totalDep = completed.reduce((acc, p) => acc + Number(p.amountKes || 0), 0);
+          const totalDepRefs = sbClient.referrals.filter((r) => r.hasDeposited).length;
+          const totalRefDep = Number(
+            sbClient.referrals
+              .filter((r) => r.hasDeposited)
+              .reduce((acc, r) => acc + Number(r.totalDepositedKes || 0), 0)
+              .toFixed(2),
+          );
+          resolvedOverview = {
+            ...json,
+            dataSource: 'supabaseClient',
+            users: sbClient.users.length > 0 ? sbClient.users : json.users,
+            payments: sbClient.payments,
+            withdrawals: sbClient.withdrawals,
+            referrals: sbClient.referrals,
+            influencerStats: sbClient.influencerStats,
+            kpis: {
+              ...json.kpis,
+              totalUsers: sbClient.users.length || json.kpis.totalUsers,
+              activeUsers: sbClient.users.filter((u) => u.status === 'ACTIVE').length || json.kpis.activeUsers,
+              totalPayments: sbClient.payments.length,
+              completedPayments: completed.length,
+              pendingPayments: pending.length,
+              failedPayments: failed.length,
+              totalSandboxDeposited: totalDep,
+              totalReferredUsers: sbClient.referrals.length,
+              totalDepositedReferrals: totalDepRefs,
+              totalReferredDepositsKes: totalRefDep,
+              totalInfluencerRevenueKes: Number((totalRefDep * 0.35).toFixed(2)),
+            },
+          };
+        }
+      }
+
+      setData(resolvedOverview);
       setLastSyncedAt(new Date().toLocaleTimeString());
       if (typeof json.engineHealth?.hedgingFactor === 'number') {
         setHedgingFactorDraft(json.engineHealth.hedgingFactor);
@@ -848,12 +900,65 @@ export default function AdminControlCenter({
           </div>
 
           {data.dataWarning && (
-            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-3">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-semibold text-white">Database Sync Configuration Notice</div>
-                <p className="leading-relaxed">{data.dataWarning}</p>
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 space-y-3">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-white">Database Sync Configuration Notice</div>
+                  <p className="leading-relaxed text-amber-200/90">{data.dataWarning}</p>
+                </div>
               </div>
+
+              {data.configStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 pt-1">
+                  {[
+                    { label: 'SUPABASE_URL', ok: data.configStatus.hasSupabaseUrl },
+                    { label: 'SUPABASE_ANON_KEY', ok: data.configStatus.hasSupabaseAnonKey },
+                    { label: 'SERVICE_ROLE_KEY', ok: data.configStatus.hasSupabaseServiceKey },
+                    { label: 'POSTGRES / DB URL', ok: data.configStatus.hasPostgresUrl },
+                    {
+                      label: `M-PESA (${data.configStatus.mpesaEnv})`,
+                      ok: data.configStatus.mpesaConfigured,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-[11px] font-mono ${
+                        item.ok
+                          ? 'bg-[#28A909]/15 border-[#28A909]/35 text-[#28A909]'
+                          : 'bg-red-500/10 border-red-500/30 text-red-300'
+                      }`}
+                    >
+                      {item.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span className="truncate">{item.label}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {data.dataSource === 'serverlessMemory' && (
+                <div className="rounded-lg bg-black/30 border border-white/10 p-3 space-y-1.5 text-[11px] text-[#C5CAD3]">
+                  <div className="font-semibold text-white">Quick Fix (takes 1 minute in Vercel):</div>
+                  <div>
+                    1. Open <span className="text-white font-medium">Vercel → Project Settings → Environment Variables</span> (or connect Supabase / Neon under <span className="text-white font-medium">Vercel → Storage</span>).
+                  </div>
+                  <div>
+                    2. Add <span className="font-mono text-amber-200">SUPABASE_URL</span>,{' '}
+                    <span className="font-mono text-amber-200">VITE_SUPABASE_URL</span>,{' '}
+                    <span className="font-mono text-amber-200">SUPABASE_ANON_KEY</span>,{' '}
+                    <span className="font-mono text-amber-200">VITE_SUPABASE_ANON_KEY</span>, and{' '}
+                    <span className="font-mono text-amber-200">SUPABASE_SERVICE_ROLE_KEY</span> (from Supabase → Settings → API) — or add{' '}
+                    <span className="font-mono text-amber-200">DATABASE_URL</span> / <span className="font-mono text-amber-200">POSTGRES_URL</span> for automatic PostgreSQL sync.
+                  </div>
+                  <div>
+                    3. Open <span className="text-white font-medium">Vercel → Deployments → Redeploy</span> so the new environment variables take effect, then run <span className="font-mono text-amber-200">supabase/schema.sql</span> once in Supabase SQL Editor.
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

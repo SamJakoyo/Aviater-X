@@ -4,6 +4,7 @@ import https from 'https';
 import express, { type Request, type Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { GoogleGenAI } from '@google/genai';
+import { Pool } from 'pg';
 
 const OWNER_ADMIN_EMAIL = 'samjakoyo26@gmail.com';
 const SESSION_COOKIE_NAME = 'avx_session';
@@ -12,12 +13,24 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ACCOUNT_COOKIE_NAME = 'avx_acct';
 const ACCOUNT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+function cleanEnvValue(val: string | undefined): string {
+  if (!val) return '';
+  let s = val.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(/[\r\n]+/g, '');
+}
+
 const SERVER_SECRET_SEED =
-  process.env['SESSION_SECRET'] ||
-  process.env['SUPABASE_SERVICE_ROLE_KEY'] ||
-  process.env['MPESA_CONSUMER_SECRET'] ||
-  process.env['MPESA_PASSKEY'] ||
-  process.env['GEMINI_API_KEY'] ||
+  cleanEnvValue(process.env['SESSION_SECRET']) ||
+  cleanEnvValue(process.env['SUPABASE_SERVICE_ROLE_KEY']) ||
+  cleanEnvValue(process.env['SUPABASE_SECRET_KEY']) ||
+  cleanEnvValue(process.env['DATABASE_URL']) ||
+  cleanEnvValue(process.env['POSTGRES_URL']) ||
+  cleanEnvValue(process.env['MPESA_CONSUMER_SECRET']) ||
+  cleanEnvValue(process.env['MPESA_PASSKEY']) ||
+  cleanEnvValue(process.env['GEMINI_API_KEY']) ||
   '';
 
 const SESSION_SECRET = SERVER_SECRET_SEED
@@ -25,30 +38,208 @@ const SESSION_SECRET = SERVER_SECRET_SEED
   : crypto.randomBytes(32).toString('hex');
 
 // Resolve Supabase configuration from whichever env var naming convention is set in Vercel
-const SUPABASE_URL = (
+const rawSupabaseUrlCandidate = cleanEnvValue(
   process.env['SUPABASE_URL'] ||
-  process.env['VITE_SUPABASE_URL'] ||
-  process.env['NEXT_PUBLIC_SUPABASE_URL'] ||
-  ''
-).trim();
+    process.env['VITE_SUPABASE_URL'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_URL'] ||
+    process.env['PUBLIC_SUPABASE_URL'] ||
+    process.env['SUPABASE_PROJECT_URL'] ||
+    (cleanEnvValue(process.env['SUPABASE_PROJECT_REF'] || process.env['SUPABASE_PROJECT_ID'])
+      ? `https://${cleanEnvValue(process.env['SUPABASE_PROJECT_REF'] || process.env['SUPABASE_PROJECT_ID'])}.supabase.co`
+      : ''),
+).replace(/\/+$/, '');
 
-const SUPABASE_ANON_KEY = (
+const SUPABASE_URL =
+  rawSupabaseUrlCandidate &&
+  !rawSupabaseUrlCandidate.startsWith('http://') &&
+  !rawSupabaseUrlCandidate.startsWith('https://') &&
+  rawSupabaseUrlCandidate.includes('.supabase.co')
+    ? `https://${rawSupabaseUrlCandidate}`
+    : rawSupabaseUrlCandidate;
+
+const SUPABASE_ANON_KEY = cleanEnvValue(
   process.env['SUPABASE_ANON_KEY'] ||
-  process.env['SUPABASE_PUBLISHABLE_KEY'] ||
-  process.env['VITE_SUPABASE_ANON_KEY'] ||
-  process.env['VITE_SUPABASE_PUBLISHABLE_KEY'] ||
-  process.env['VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY'] ||
-  process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY'] ||
-  process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'] ||
-  process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY'] ||
-  ''
-).trim();
+    process.env['SUPABASE_PUBLISHABLE_KEY'] ||
+    process.env['SUPABASE_PUBLISHABLE_DEFAULT_KEY'] ||
+    process.env['VITE_SUPABASE_ANON_KEY'] ||
+    process.env['VITE_SUPABASE_PUBLISHABLE_KEY'] ||
+    process.env['VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY'] ||
+    process.env['PUBLIC_SUPABASE_ANON_KEY'] ||
+    process.env['PUBLIC_SUPABASE_PUBLISHABLE_KEY'],
+);
 
-const SUPABASE_SERVICE_KEY = (process.env['SUPABASE_SERVICE_ROLE_KEY'] || '').trim();
+const rawServerServiceKey = cleanEnvValue(
+  process.env['SUPABASE_SERVICE_ROLE_KEY'] ||
+    process.env['SUPABASE_SERVICE_KEY'] ||
+    process.env['SUPABASE_SECRET_KEY'] ||
+    process.env['SUPABASE_SERVICE_ROLE'],
+);
+const rawVitePrefixedServiceKey = cleanEnvValue(process.env['VITE_SUPABASE_SERVICE_ROLE_KEY']);
+const serviceKeyPrefixedWithVite = Boolean(!rawServerServiceKey && rawVitePrefixedServiceKey);
+const SUPABASE_SERVICE_KEY = rawServerServiceKey || rawVitePrefixedServiceKey;
 
 const isSupabaseEnabled = Boolean(
   SUPABASE_URL.startsWith('https://') && (SUPABASE_SERVICE_KEY.length >= 20 || SUPABASE_ANON_KEY.length >= 20),
 );
+
+// Automatic PostgreSQL fallback (Vercel Postgres, Neon, Supabase Postgres URL, or Cloud SQL env vars)
+const POSTGRES_CONN_URL = cleanEnvValue(
+  process.env['POSTGRES_URL'] ||
+    process.env['DATABASE_URL'] ||
+    process.env['POSTGRES_URL_NON_POOLING'] ||
+    process.env['POSTGRES_PRISMA_URL'] ||
+    process.env['NEON_DATABASE_URL'] ||
+    process.env['SUPABASE_DB_URL'],
+);
+const hasSqlHostConfig = Boolean(
+  cleanEnvValue(process.env['SQL_HOST']) &&
+    cleanEnvValue(process.env['SQL_USER']) &&
+    cleanEnvValue(process.env['SQL_DB_NAME']),
+);
+const isPostgresEnabled = Boolean(POSTGRES_CONN_URL || hasSqlHostConfig);
+
+let pgPoolInstance: Pool | null = null;
+let pgSchemaReadyPromise: Promise<boolean> | null = null;
+
+function getPgPool(): Pool | null {
+  if (!isPostgresEnabled) return null;
+  if (!pgPoolInstance) {
+    if (POSTGRES_CONN_URL) {
+      const isLocal = /localhost|127\.0\.0\.1/i.test(POSTGRES_CONN_URL);
+      pgPoolInstance = new Pool({
+        connectionString: POSTGRES_CONN_URL,
+        ssl: isLocal ? undefined : { rejectUnauthorized: false },
+        max: 5,
+        connectionTimeoutMillis: 10000,
+      });
+    } else {
+      pgPoolInstance = new Pool({
+        host: cleanEnvValue(process.env['SQL_HOST']),
+        user: cleanEnvValue(process.env['SQL_USER']),
+        password: cleanEnvValue(process.env['SQL_PASSWORD']),
+        database: cleanEnvValue(process.env['SQL_DB_NAME']),
+        max: 5,
+        connectionTimeoutMillis: 10000,
+      });
+    }
+    pgPoolInstance.on('error', () => undefined);
+  }
+  return pgPoolInstance;
+}
+
+async function ensurePgTables(): Promise<Pool | null> {
+  const pool = getPgPool();
+  if (!pool) return null;
+  if (!pgSchemaReadyPromise) {
+    pgSchemaReadyPromise = (async () => {
+      try {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS avx_users (
+            uid TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL DEFAULT 'Pilot',
+            phone TEXT,
+            role TEXT NOT NULL DEFAULT 'USER',
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            kyc_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+            referral_code TEXT NOT NULL UNIQUE,
+            referred_by_code TEXT,
+            demo_balance NUMERIC(14,2) NOT NULL DEFAULT 10000,
+            real_balance NUMERIC(14,2) NOT NULL DEFAULT 0,
+            password_salt TEXT,
+            password_hash TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          CREATE TABLE IF NOT EXISTS avx_mpesa_deposits (
+            id BIGSERIAL PRIMARY KEY,
+            user_uid TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            phone TEXT NOT NULL,
+            amount_kes NUMERIC(14,2) NOT NULL,
+            checkout_request_id TEXT NOT NULL UNIQUE,
+            merchant_request_id TEXT NOT NULL DEFAULT '',
+            mpesa_receipt TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            result_desc TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          CREATE TABLE IF NOT EXISTS avx_withdrawals (
+            id BIGSERIAL PRIMARY KEY,
+            user_uid TEXT NOT NULL,
+            reference_code TEXT NOT NULL UNIQUE,
+            phone TEXT NOT NULL,
+            gross_amount_kes NUMERIC(14,2) NOT NULL,
+            tax_amount_kes NUMERIC(14,2) NOT NULL DEFAULT 0,
+            net_payout_kes NUMERIC(14,2) NOT NULL DEFAULT 0,
+            processing_window TEXT NOT NULL DEFAULT '3-5 hours',
+            status TEXT NOT NULL DEFAULT 'PROCESSING',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `);
+        return true;
+      } catch {
+        pgSchemaReadyPromise = null;
+        return false;
+      }
+    })();
+  }
+  const ok = await pgSchemaReadyPromise;
+  return ok ? pool : null;
+}
+
+async function pgUpsertUser(params: {
+  uid: string;
+  email: string;
+  displayName?: string | null;
+  phone?: string | null;
+  referredByCode?: string | null;
+  passwordSalt?: string | null;
+  passwordHash?: string | null;
+}): Promise<void> {
+  const pool = await ensurePgTables();
+  if (!pool || !params.uid || !params.email) return;
+  const email = params.email.trim().toLowerCase();
+  const suffix = params.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+  const referralCode = `AVX-${suffix}`;
+  const cleanRef = (params.referredByCode || '').trim().toUpperCase();
+  const referredByCode =
+    /^[A-Z0-9-]{4,24}$/.test(cleanRef) && cleanRef !== referralCode ? cleanRef : null;
+  const role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER';
+  const displayName = (params.displayName || '').trim() || email.split('@')[0] || 'Pilot';
+  try {
+    await pool.query(
+      `INSERT INTO avx_users (uid, email, display_name, phone, role, referral_code, referred_by_code, password_salt, password_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (email) DO UPDATE SET
+         display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), avx_users.display_name),
+         phone = COALESCE(EXCLUDED.phone, avx_users.phone),
+         role = CASE WHEN LOWER(avx_users.email) = $10 THEN 'SUPER_ADMIN' ELSE avx_users.role END,
+         referred_by_code = COALESCE(avx_users.referred_by_code, EXCLUDED.referred_by_code),
+         password_salt = COALESCE(EXCLUDED.password_salt, avx_users.password_salt),
+         password_hash = COALESCE(EXCLUDED.password_hash, avx_users.password_hash),
+         updated_at = NOW()`,
+      [
+        params.uid,
+        email,
+        displayName,
+        params.phone?.trim() || null,
+        role,
+        referralCode,
+        referredByCode,
+        params.passwordSalt || null,
+        params.passwordHash || null,
+        OWNER_ADMIN_EMAIL,
+      ],
+    );
+  } catch {
+    // Non-fatal
+  }
+}
 
 function createSupabaseAdminClient(): SupabaseClient | null {
   if (!isSupabaseEnabled || !SUPABASE_SERVICE_KEY) return null;
@@ -179,6 +370,7 @@ interface ServerlessAccountRecord {
   email: string;
   displayName: string;
   phone: string | null;
+  referredByCode?: string | null;
   salt: string;
   passwordHash: string;
   demoBalance?: number;
@@ -186,7 +378,61 @@ interface ServerlessAccountRecord {
   createdAt: string;
 }
 
+interface ServerlessDepositRecord {
+  id: number;
+  userUid: string;
+  userEmail: string;
+  userName?: string;
+  idempotencyKey: string;
+  phone: string;
+  amountKes: number;
+  checkoutRequestId: string;
+  merchantRequestId: string;
+  mpesaReceipt: string | null;
+  status: 'PENDING' | 'COMPLETED' | 'FAILED';
+  resultDesc: string | null;
+  environment: 'PRODUCTION' | 'SANDBOX';
+  createdAt: string;
+}
+
 const serverlessAccounts = new Map<string, ServerlessAccountRecord>();
+const serverlessDeposits = new Map<string, ServerlessDepositRecord>();
+
+function recordMemoryAccount(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+  phone?: string | null;
+  referredByCode?: string | null;
+}): void {
+  const email = params.email.trim().toLowerCase();
+  if (!email) return;
+  const existing = serverlessAccounts.get(email);
+  if (existing) {
+    existing.displayName = params.displayName?.trim() || existing.displayName;
+    if (params.phone) existing.phone = params.phone;
+    if (params.referredByCode && !existing.referredByCode) {
+      existing.referredByCode = params.referredByCode.trim().toUpperCase();
+    }
+    return;
+  }
+  if (serverlessAccounts.size > 500) {
+    const oldestKey = serverlessAccounts.keys().next().value;
+    if (oldestKey) serverlessAccounts.delete(oldestKey);
+  }
+  serverlessAccounts.set(email, {
+    uid: params.uid,
+    email,
+    displayName: params.displayName?.trim() || email.split('@')[0] || 'Pilot',
+    phone: params.phone?.trim() || null,
+    referredByCode: params.referredByCode?.trim().toUpperCase() || null,
+    salt: '',
+    passwordHash: '',
+    demoBalance: 10000,
+    realBalance: 0,
+    createdAt: new Date().toISOString(),
+  });
+}
 
 function hashServerPassword(password: string, existingSalt?: string): { salt: string; hash: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
@@ -592,11 +838,15 @@ app.use(express.json({ limit: '1mb' }));
 // HEALTH & BOOTSTRAP
 // =========================================================================
 app.get('/api/health', (_req, res) => {
+  const daraja = getServerlessDarajaConfig();
   res.json({
     ok: true,
     service: 'aviator-x',
     runtime: 'vercel-serverless',
     supabaseConfigured: isSupabaseEnabled,
+    postgresConfigured: isPostgresEnabled,
+    mpesaConfigured: daraja.hasCreds,
+    mpesaEnv: daraja.isProd ? 'PRODUCTION' : 'SANDBOX',
     timestamp: new Date().toISOString(),
   });
 });
@@ -852,12 +1102,30 @@ app.post('/api/auth/register', async (req, res) => {
       );
       const data = (await resp.json()) as { localId?: string; idToken?: string; error?: { message?: string } };
       if (resp.ok && data.localId) {
-        const user = buildDefaultUserProfile({
+        await pgUpsertUser({
           uid: data.localId,
           email,
-          name: displayName || undefined,
-          source: 'firebase',
+          displayName: displayName || undefined,
+          phone,
+          referredByCode: validReferralCode,
         });
+        recordMemoryAccount({
+          uid: data.localId,
+          email,
+          displayName: displayName || undefined,
+          phone,
+          referredByCode: validReferralCode,
+        });
+        const user = {
+          ...buildDefaultUserProfile({
+            uid: data.localId,
+            email,
+            name: displayName || undefined,
+            source: 'firebase',
+          }),
+          phone,
+          referredByCode: validReferralCode,
+        };
         const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
         setSessionCookie(res, sessionTok);
         res.status(201).json({ token: data.idToken || sessionTok, user });
@@ -870,11 +1138,62 @@ app.post('/api/auth/register', async (req, res) => {
     }
   }
 
+  // PostgreSQL direct registration if Postgres is configured without Supabase
+  if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const existingRes = await pool.query(
+        'SELECT uid, email, display_name, phone, role, status, kyc_status, referral_code, referred_by_code, demo_balance, real_balance, password_salt, password_hash, created_at FROM avx_users WHERE LOWER(email) = $1 LIMIT 1',
+        [email],
+      );
+      if (existingRes.rows.length > 0) {
+        const row = existingRes.rows[0];
+        if (!row.password_salt || !row.password_hash || !verifyServerPassword(password, String(row.password_salt), String(row.password_hash))) {
+          res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+          return;
+        }
+        const user = {
+          ...buildDefaultUserProfile({ uid: String(row.uid), email, name: String(row.display_name || ''), source: 'session' }),
+          phone: (row.phone as string | null) ?? null,
+          referralCode: String(row.referral_code),
+          referredByCode: (row.referred_by_code as string | null) ?? null,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          createdAt: new Date(row.created_at).toISOString(),
+        };
+        const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+        setSessionCookie(res, sessionTok);
+        res.status(200).json({ token: sessionTok, user });
+        return;
+      }
+      const { salt, hash } = hashServerPassword(password);
+      const uid = `usr_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 20)}`;
+      await pgUpsertUser({
+        uid,
+        email,
+        displayName: displayName || undefined,
+        phone,
+        referredByCode: validReferralCode,
+        passwordSalt: salt,
+        passwordHash: hash,
+      });
+      const user = {
+        ...buildDefaultUserProfile({ uid, email, name: displayName || undefined, source: 'session' }),
+        phone,
+        referredByCode: validReferralCode,
+      };
+      const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+      setSessionCookie(res, sessionTok);
+      res.status(201).json({ token: sessionTok, user });
+      return;
+    }
+  }
+
   // Server-verified scrypt account registration with signed HttpOnly cookies & Bearer token
   const existingMem = serverlessAccounts.get(email);
   const existingCookie = readAccountCookie(req);
   const existingRecord = existingMem || (existingCookie?.email === email ? existingCookie : null);
-  if (existingRecord) {
+  if (existingRecord && existingRecord.salt && existingRecord.passwordHash) {
     if (!verifyServerPassword(password, existingRecord.salt, existingRecord.passwordHash)) {
       res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
       return;
@@ -887,6 +1206,7 @@ app.post('/api/auth/register', async (req, res) => {
         source: 'session',
       }),
       phone: existingRecord.phone,
+      referredByCode: existingRecord.referredByCode ?? null,
     };
     const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
     setSessionCookie(res, sessionTok);
@@ -902,6 +1222,7 @@ app.post('/api/auth/register', async (req, res) => {
     email,
     displayName: displayName || email.split('@')[0] || 'Pilot',
     phone,
+    referredByCode: validReferralCode,
     salt,
     passwordHash: hash,
     createdAt: new Date().toISOString(),
@@ -920,6 +1241,7 @@ app.post('/api/auth/register', async (req, res) => {
       source: 'session',
     }),
     phone: newRecord.phone,
+    referredByCode: validReferralCode,
   };
   const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
   setSessionCookie(res, sessionTok);
@@ -1004,26 +1326,90 @@ app.post('/api/auth/login', async (req, res) => {
         error?: { message?: string };
       };
       if (resp.ok && data.localId) {
+        await pgUpsertUser({
+          uid: data.localId,
+          email,
+          displayName: data.displayName || undefined,
+        });
+        recordMemoryAccount({
+          uid: data.localId,
+          email,
+          displayName: data.displayName || undefined,
+        });
         const user = buildDefaultUserProfile({
           uid: data.localId,
           email,
           name: data.displayName || undefined,
           source: 'firebase',
         });
+        if (isPostgresEnabled) {
+          const pool = await ensurePgTables();
+          if (pool) {
+            const pRes = await pool
+              .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [email])
+              .catch(() => null);
+            const row = pRes?.rows?.[0];
+            if (row) {
+              user.displayName = String(row.display_name || user.displayName);
+              user.phone = (row.phone as string | null) ?? user.phone;
+              user.referralCode = String(row.referral_code || user.referralCode);
+              user.referredByCode = (row.referred_by_code as string | null) ?? null;
+              user.demoBalance = Number(row.demo_balance ?? user.demoBalance);
+              user.sandboxCashBalance = Number(row.real_balance ?? user.sandboxCashBalance);
+            }
+          }
+        }
         const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
         setSessionCookie(res, sessionTok);
         res.json({ token: data.idToken || sessionTok, user });
         return;
       }
     } catch {
-      // Fall through to server-verified scrypt check
+      // Fall through to Postgres / server-verified scrypt check
+    }
+  }
+
+  // PostgreSQL direct login when Postgres is configured without Supabase
+  if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const pRes = await pool
+        .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [email])
+        .catch(() => null);
+      const row = pRes?.rows?.[0];
+      if (row && row.password_salt && row.password_hash) {
+        if (!verifyServerPassword(password, String(row.password_salt), String(row.password_hash))) {
+          res.status(401).json({ error: 'Invalid email or password.' });
+          return;
+        }
+        const user = {
+          ...buildDefaultUserProfile({
+            uid: String(row.uid),
+            email,
+            name: String(row.display_name || ''),
+            source: 'session',
+          }),
+          phone: (row.phone as string | null) ?? null,
+          status: String(row.status || 'ACTIVE'),
+          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+          referralCode: String(row.referral_code || `AVX-${String(row.uid).slice(0, 6).toUpperCase()}`),
+          referredByCode: (row.referred_by_code as string | null) ?? null,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          createdAt: new Date(row.created_at).toISOString(),
+        };
+        const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+        setSessionCookie(res, sessionTok);
+        res.json({ token: sessionTok, user });
+        return;
+      }
     }
   }
 
   // Server-verified scrypt login (checks warm memory store or HMAC-signed HttpOnly avx_acct cookie)
   const memRec = serverlessAccounts.get(email);
   const cookieRec = readAccountCookie(req);
-  const record = memRec || (cookieRec?.email === email ? cookieRec : null);
+  const record = (memRec?.salt && memRec.passwordHash ? memRec : null) || (cookieRec?.email === email ? cookieRec : null);
 
   if (!record) {
     res.status(401).json({
@@ -1047,7 +1433,8 @@ app.post('/api/auth/login', async (req, res) => {
       source: 'session',
     }),
     phone: record.phone,
-    demoBalance: typeof record.demoBalance === 'number' ? record.demoBalance : 50000,
+    referredByCode: record.referredByCode ?? null,
+    demoBalance: typeof record.demoBalance === 'number' ? record.demoBalance : 10000,
     sandboxCashBalance: typeof record.realBalance === 'number' ? record.realBalance : 0,
   };
   const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
@@ -1062,6 +1449,16 @@ app.post('/api/auth/firebase-login', async (req, res) => {
     res.status(401).json({ error: 'Unauthorized: Valid token required.' });
     return;
   }
+  await pgUpsertUser({
+    uid: identity.uid,
+    email: identity.email,
+    displayName: identity.name,
+  });
+  recordMemoryAccount({
+    uid: identity.uid,
+    email: identity.email,
+    displayName: identity.name,
+  });
   const user = buildDefaultUserProfile(identity);
   const token = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
   setSessionCookie(res, token);
@@ -1249,6 +1646,102 @@ app.get('/api/me', async (req, res) => {
         }
       }
     }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const pRes = await pool
+        .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [identity.email.toLowerCase()])
+        .catch(() => null);
+      const row = pRes?.rows?.[0];
+      if (row) {
+        userProfile = {
+          ...userProfile,
+          uid: String(row.uid),
+          displayName: String(row.display_name || userProfile.displayName),
+          phone: (row.phone as string | null) ?? userProfile.phone,
+          role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+          status: String(row.status || 'ACTIVE'),
+          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+          referralCode: String(row.referral_code || userProfile.referralCode),
+          referredByCode: (row.referred_by_code as string | null) ?? null,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          createdAt: new Date(row.created_at).toISOString(),
+        };
+      }
+      const [depRes, wdRes, refUsersRes] = await Promise.all([
+        pool
+          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
+            userProfile.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
+            userProfile.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query(
+            `SELECT u.uid, u.email, u.display_name, u.created_at,
+                    COALESCE((SELECT SUM(d.amount_kes) FROM avx_mpesa_deposits d WHERE d.user_uid = u.uid AND d.status = 'COMPLETED'), 0) AS total_deposited
+             FROM avx_users u
+             WHERE UPPER(u.referred_by_code) = $1 AND u.uid <> $2
+             ORDER BY u.created_at DESC
+             LIMIT 200`,
+            [userProfile.referralCode.toUpperCase(), userProfile.uid],
+          )
+          .catch(() => ({ rows: [] })),
+      ]);
+
+      payments = depRes.rows.map((p) => ({
+        id: Number(p.id),
+        idempotencyKey: String(p.idempotency_key),
+        provider: 'MPESA',
+        environment: getServerlessDarajaConfig().isProd ? 'PRODUCTION' : 'SANDBOX',
+        phone: String(p.phone),
+        amountKes: Number(p.amount_kes),
+        currency: 'KES',
+        checkoutRequestId: String(p.checkout_request_id),
+        merchantRequestId: String(p.merchant_request_id || ''),
+        mpesaReceipt: p.mpesa_receipt ? String(p.mpesa_receipt) : null,
+        resultCode: p.status === 'COMPLETED' ? 0 : null,
+        resultDesc: p.result_desc ? String(p.result_desc) : null,
+        status: String(p.status || 'PENDING'),
+        accountCreditType: 'SANDBOX_CASH',
+        createdAt: new Date(p.created_at).toISOString(),
+      }));
+
+      withdrawals = wdRes.rows.map((w) => ({
+        id: Number(w.id),
+        referenceCode: String(w.reference_code),
+        phone: String(w.phone),
+        grossAmountKes: Number(w.gross_amount_kes),
+        processingWindow: String(w.processing_window || '3-5 hours'),
+        status: String(w.status || 'PROCESSING'),
+        createdAt: new Date(w.created_at).toISOString(),
+      }));
+
+      referralsList = refUsersRes.rows.map((r) => {
+        const totalDepositedKes = Number(Number(r.total_deposited || 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const revenueEarnedKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        return {
+          id: stableNumericId(String(r.uid)),
+          status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+          fraudRiskScore: 0,
+          rewardAmountKes: revenueEarnedKes,
+          createdAt: new Date(r.created_at).toISOString(),
+          referredEmail: String(r.email || ''),
+          referredName: String(r.display_name || 'Pilot'),
+          hasDeposited,
+          totalDepositedKes,
+          revenueEarnedKes,
+        };
+      });
+    }
   }
 
   const depositedClients = referralsList.filter((r) => r.hasDeposited);
@@ -1348,11 +1841,34 @@ app.post('/api/wallet/sync-round', async (req, res) => {
     }
   }
 
+  // PostgreSQL balance sync when Postgres is configured without Supabase
+  if (!isSupabaseEnabled && isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const updRes = await pool
+        .query(
+          accountType === 'DEMO'
+            ? `UPDATE avx_users SET demo_balance = GREATEST(0, ROUND((demo_balance + $1)::numeric, 2)), updated_at = NOW() WHERE LOWER(email) = $2 RETURNING demo_balance, real_balance`
+            : `UPDATE avx_users SET real_balance = GREATEST(0, ROUND((real_balance + $1)::numeric, 2)), updated_at = NOW() WHERE LOWER(email) = $2 RETURNING demo_balance, real_balance`,
+          [Number(delta.toFixed(2)), identity.email.toLowerCase()],
+        )
+        .catch(() => null);
+      if (updRes?.rows?.[0]) {
+        res.json({
+          demoBalance: Number(updRes.rows[0].demo_balance ?? 10000),
+          sandboxCashBalance: Number(updRes.rows[0].real_balance ?? 0),
+        });
+        return;
+      }
+    }
+  }
+
   // Fallback for serverless cookie/memory accounts
   const memRec = serverlessAccounts.get(identity.email);
   const cookieRec = readAccountCookie(req);
   const existing = memRec || (cookieRec?.email === identity.email ? cookieRec : null);
-  const curDemo = typeof existing?.demoBalance === 'number' ? existing.demoBalance : 50000;
+  const curDemo = typeof existing?.demoBalance === 'number' ? existing.demoBalance : 10000;
   const curReal = typeof existing?.realBalance === 'number' ? existing.realBalance : 0;
   const nextDemo =
     accountType === 'DEMO' ? Math.max(0, Number((curDemo + delta).toFixed(2))) : curDemo;
@@ -1366,7 +1882,9 @@ app.post('/api/wallet/sync-round', async (req, res) => {
       realBalance: nextReal,
     };
     serverlessAccounts.set(identity.email, updatedRec);
-    setAccountCookie(res, updatedRec);
+    if (updatedRec.salt && updatedRec.passwordHash) {
+      setAccountCookie(res, updatedRec);
+    }
   }
 
   res.json({ demoBalance: nextDemo, sandboxCashBalance: nextReal });
@@ -1444,6 +1962,44 @@ app.post('/api/referrals/apply', async (req, res) => {
     }
   }
 
+  if (!isSupabaseEnabled && isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const meRes = await pool.query(
+        'SELECT uid, referral_code, referred_by_code FROM avx_users WHERE LOWER(email) = $1 LIMIT 1',
+        [identity.email.toLowerCase()],
+      );
+      const me = meRes.rows[0];
+      if (!me) {
+        res.status(404).json({ error: 'Account profile not found.' });
+        return;
+      }
+      if (me.referred_by_code) {
+        res.status(400).json({ error: 'A referral code has already been linked to your account.' });
+        return;
+      }
+      if (String(me.referral_code || '').toUpperCase() === code) {
+        res.status(400).json({ error: 'Self-referral is not allowed.' });
+        return;
+      }
+      const invRes = await pool.query(
+        'SELECT uid, referral_code FROM avx_users WHERE UPPER(referral_code) = $1 LIMIT 1',
+        [code],
+      );
+      if (invRes.rows.length === 0) {
+        res.status(404).json({ error: 'Referral code not found.' });
+        return;
+      }
+      await pool.query(
+        'UPDATE avx_users SET referred_by_code = $1, updated_at = NOW() WHERE uid = $2',
+        [String(invRes.rows[0].referral_code).toUpperCase(), me.uid],
+      );
+      res.json({ ok: true, referralCode: code, message: 'Referral code linked successfully.' });
+      return;
+    }
+  }
+
   res.status(503).json({ error: 'Referral linking requires a configured database connection.' });
 });
 
@@ -1454,7 +2010,7 @@ const MPESA_MIN_DEPOSIT_KES = 10;
 const MPESA_MAX_DEPOSIT_KES = 70000;
 const MPESA_MIN_WITHDRAW_KES = 1500;
 const MPESA_MAX_WITHDRAW_KES = 500000;
-const MPESA_HMAC_SECRET = (process.env['MPESA_CALLBACK_SECRET'] || '').trim() || SESSION_SECRET;
+const MPESA_HMAC_SECRET = cleanEnvValue(process.env['MPESA_CALLBACK_SECRET']) || SESSION_SECRET;
 
 function normalizeKenyanPhoneServerless(raw: string): string | null {
   const digits = raw.replace(/\D/g, '');
@@ -1462,15 +2018,6 @@ function normalizeKenyanPhoneServerless(raw: string): string | null {
   if (/^0(7|1)\d{8}$/.test(digits)) return `254${digits.slice(1)}`;
   if (/^(7|1)\d{8}$/.test(digits)) return `254${digits}`;
   return null;
-}
-
-function cleanEnvValue(val: string | undefined): string {
-  if (!val) return '';
-  let s = val.trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    s = s.slice(1, -1).trim();
-  }
-  return s.replace(/[\r\n]+/g, '');
 }
 
 function getServerlessDarajaConfig() {
@@ -1495,7 +2042,11 @@ function getServerlessDarajaConfig() {
     Boolean(cleanEnvValue(process.env['MPESA_TILL_NUMBER']) && !txTypeEnv)
       ? 'CustomerBuyGoodsOnline'
       : 'CustomerPayBillOnline';
-  const isProd = cleanEnvValue(process.env['MPESA_ENV']).toLowerCase() === 'production';
+  const mpesaEnvNormalized = cleanEnvValue(process.env['MPESA_ENV']).toLowerCase();
+  const isProd =
+    mpesaEnvNormalized === 'production' ||
+    mpesaEnvNormalized === 'prod' ||
+    mpesaEnvNormalized === 'live';
   const baseUrl = isProd ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke';
 
   const missing: string[] = [];
@@ -1905,7 +2456,81 @@ async function creditSupabaseDepositIdempotent(params: {
   const fallbackReceipt =
     params.mpesaReceipt || `MPX${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
+  // Update warm memory mirror immediately if present
+  const memDep = serverlessDeposits.get(params.checkoutRequestId);
+  if (memDep && memDep.status === 'PENDING') {
+    memDep.status = 'COMPLETED';
+    memDep.mpesaReceipt = fallbackReceipt;
+    memDep.resultDesc = 'The service request is processed successfully.';
+  }
+
   if (!isSupabaseEnabled) {
+    if (isPostgresEnabled) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        const exRes = await pool
+          .query(
+            'SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE checkout_request_id = $1 LIMIT 1',
+            [params.checkoutRequestId],
+          )
+          .catch(() => null);
+        const existing = exRes?.rows?.[0];
+        if (existing) {
+          if (existing.status === 'COMPLETED') {
+            return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
+          }
+          const upd = await pool
+            .query(
+              `UPDATE avx_mpesa_deposits SET status = 'COMPLETED', mpesa_receipt = $1, result_desc = 'The service request is processed successfully.' WHERE id = $2 AND status = 'PENDING' RETURNING id`,
+              [fallbackReceipt, existing.id],
+            )
+            .catch(() => null);
+          if (upd && upd.rows.length > 0) {
+            const balRes = await pool
+              .query(
+                `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
+                [Number(existing.amount_kes), params.phone, existing.user_uid],
+              )
+              .catch(() => null);
+            return {
+              receipt: fallbackReceipt,
+              balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
+            };
+          }
+          return { receipt: fallbackReceipt };
+        }
+        if (params.uid && params.amountKes > 0) {
+          const ins = await pool
+            .query(
+              `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, mpesa_receipt, status, result_desc)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, 'COMPLETED', 'The service request is processed successfully.')
+               ON CONFLICT (checkout_request_id) DO NOTHING RETURNING id`,
+              [
+                params.uid,
+                params.idempotencyKey || `DEP-${params.checkoutRequestId}`,
+                params.phone,
+                params.amountKes,
+                params.checkoutRequestId,
+                `MR_${Date.now()}`,
+                fallbackReceipt,
+              ],
+            )
+            .catch(() => null);
+          if (ins && ins.rows.length > 0) {
+            const balRes = await pool
+              .query(
+                `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
+                [params.amountKes, params.phone, params.uid],
+              )
+              .catch(() => null);
+            return {
+              receipt: fallbackReceipt,
+              balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
+            };
+          }
+        }
+      }
+    }
     return { receipt: fallbackReceipt };
   }
 
@@ -2085,7 +2710,29 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     return;
   }
 
-  // Persist PENDING deposit in Supabase (via service role or authenticated RPC) so Admin Panel sees every STK push immediately
+  // Always mirror into warm memory store so even unconfigured deployments reflect live STK pushes
+  if (serverlessDeposits.size > 500) {
+    const oldestKey = serverlessDeposits.keys().next().value;
+    if (oldestKey) serverlessDeposits.delete(oldestKey);
+  }
+  serverlessDeposits.set(checkoutRequestId, {
+    id: Date.now(),
+    userUid: identity.uid,
+    userEmail: identity.email,
+    userName: identity.name,
+    idempotencyKey,
+    phone: normalizedPhone,
+    amountKes,
+    checkoutRequestId,
+    merchantRequestId,
+    mpesaReceipt: null,
+    status: 'PENDING',
+    resultDesc: 'STK Push sent to handset.',
+    environment,
+    createdAt: new Date().toISOString(),
+  });
+
+  // Persist PENDING deposit in Supabase or PostgreSQL so Admin Panel sees every STK push immediately
   if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
@@ -2122,6 +2769,24 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
           })
           .then(() => undefined, () => undefined);
       }
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({
+        uid: identity.uid,
+        email: identity.email,
+        displayName: identity.name,
+        phone: normalizedPhone,
+      });
+      await pool
+        .query(
+          `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, status, result_desc)
+           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'STK Push sent to handset.')
+           ON CONFLICT (checkout_request_id) DO NOTHING`,
+          [identity.uid, idempotencyKey, normalizedPhone, amountKes, checkoutRequestId, merchantRequestId],
+        )
+        .catch(() => undefined);
     }
   }
 
@@ -2290,19 +2955,24 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
       const amountItem = items.find((i) => i.Name === 'Amount');
       const mpesaReceipt = receiptItem ? String(receiptItem.Value) : undefined;
 
-      if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
-        const sbAdmin = createSupabaseForRequest();
-        if (sbAdmin) {
-          if (resultCode === 0) {
-            await creditSupabaseDepositIdempotent({
-              uid: '',
-              checkoutRequestId,
-              phone: phoneItem ? String(phoneItem.Value) : '',
-              amountKes: amountItem ? Number(amountItem.Value) : 0,
-              idempotencyKey: checkoutRequestId,
-              mpesaReceipt,
-            });
-          } else {
+      if (resultCode === 0) {
+        await creditSupabaseDepositIdempotent({
+          uid: '',
+          checkoutRequestId,
+          phone: phoneItem ? String(phoneItem.Value) : '',
+          amountKes: amountItem ? Number(amountItem.Value) : 0,
+          idempotencyKey: checkoutRequestId,
+          mpesaReceipt,
+        });
+      } else {
+        const memDep = serverlessDeposits.get(checkoutRequestId);
+        if (memDep && memDep.status === 'PENDING') {
+          memDep.status = 'FAILED';
+          memDep.resultDesc = resultDesc || 'Request cancelled by user.';
+        }
+        if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+          const sbAdmin = createSupabaseAdminClient();
+          if (sbAdmin) {
             await sbAdmin
               .from('mpesa_deposits')
               .update({
@@ -2311,6 +2981,16 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
               })
               .eq('checkout_request_id', checkoutRequestId)
               .eq('status', 'PENDING');
+          }
+        } else if (isPostgresEnabled) {
+          const pool = await ensurePgTables();
+          if (pool) {
+            await pool
+              .query(
+                `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+                [resultDesc || 'Request cancelled by user.', checkoutRequestId],
+              )
+              .catch(() => undefined);
           }
         }
       }
@@ -2616,7 +3296,8 @@ app.get('/api/admin/overview', async (req, res) => {
   let withdrawalsList: Record<string, unknown>[] = [];
   const depositsByUid = new Map<string, number>();
 
-  let dataSource: 'supabaseServiceRole' | 'supabaseUserJwt' | 'serverlessMemory' = 'serverlessMemory';
+  let dataSource: 'supabaseServiceRole' | 'supabaseUserJwt' | 'postgresDatabase' | 'serverlessMemory' =
+    'serverlessMemory';
   let dataWarning: string | null = null;
   const darajaCfg = getServerlessDarajaConfig();
 
@@ -2846,14 +3527,178 @@ app.get('/api/admin/overview', async (req, res) => {
           dataWarning =
             'Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (and re-run supabase/schema.sql in Supabase SQL Editor) to sync all Auth users, M-PESA deposits, and influencer totals directly without RLS restrictions.';
         }
+      } else if (serviceKeyPrefixedWithVite) {
+        dataWarning =
+          'Security notice: Your Supabase service key is currently named VITE_SUPABASE_SERVICE_ROLE_KEY. Rename it to SUPABASE_SERVICE_ROLE_KEY (without VITE_) in Vercel Environment Variables and redeploy so it stays server-side only.';
       }
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      dataSource = 'postgresDatabase';
+      const [uRes, dRes, wRes] = await Promise.all([
+        pool.query('SELECT * FROM avx_users ORDER BY created_at DESC LIMIT 1000').catch(() => ({ rows: [] })),
+        pool.query('SELECT * FROM avx_mpesa_deposits ORDER BY created_at DESC LIMIT 500').catch(() => ({ rows: [] })),
+        pool.query('SELECT * FROM avx_withdrawals ORDER BY created_at DESC LIMIT 200').catch(() => ({ rows: [] })),
+      ]);
+
+      const seenUids = new Set<string>();
+      for (const row of uRes.rows) {
+        const uid = String(row.uid);
+        seenUids.add(uid);
+        const email = String(row.email || '').toLowerCase();
+        usersList.push({
+          id: stableNumericId(uid),
+          uid,
+          email,
+          displayName: String(row.display_name || email.split('@')[0] || 'Pilot'),
+          phone: (row.phone as string | null) ?? null,
+          avatarUrl: null,
+          role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+          status: String(row.status || 'ACTIVE'),
+          ageVerified: true,
+          dateOfBirth: null,
+          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+          jurisdiction: 'KE',
+          referralCode: String(row.referral_code || `AVX-${uid.slice(0, 6).toUpperCase()}`),
+          referredByCode: (row.referred_by_code as string | null) ?? null,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          promoCreditBalance: 0,
+          expiredPromoBalance: 0,
+          preferences: {},
+          createdAt: new Date(row.created_at).toISOString(),
+        });
+      }
+
+      // Also check if Supabase public.profiles / mpesa_deposits exist in the same Postgres database
+      const sbProfRes = await pool
+        .query('SELECT * FROM public.profiles ORDER BY created_at DESC LIMIT 1000')
+        .catch(() => null);
+      if (sbProfRes && Array.isArray(sbProfRes.rows)) {
+        for (const row of sbProfRes.rows) {
+          const uid = String(row.id);
+          if (seenUids.has(uid)) continue;
+          seenUids.add(uid);
+          const email = String(row.email || '').toLowerCase();
+          usersList.push({
+            id: stableNumericId(uid),
+            uid,
+            email,
+            displayName: String(row.display_name || email.split('@')[0] || 'Pilot'),
+            phone: (row.phone as string | null) ?? null,
+            avatarUrl: (row.avatar_url as string | null) ?? null,
+            role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+            status: String(row.status || 'ACTIVE'),
+            ageVerified: Boolean(row.age_verified ?? true),
+            dateOfBirth: null,
+            kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+            jurisdiction: String(row.jurisdiction || 'KE'),
+            referralCode: String(row.referral_code || `AVX-${uid.slice(0, 6).toUpperCase()}`),
+            referredByCode: (row.referred_by_code as string | null) ?? null,
+            demoBalance: Number(row.demo_balance ?? 10000),
+            sandboxCashBalance: Number(row.real_balance ?? 0),
+            promoCreditBalance: Number(row.promo_credit_balance ?? 0),
+            expiredPromoBalance: Number(row.expired_promo_balance ?? 0),
+            preferences: {},
+            createdAt: new Date(row.created_at).toISOString(),
+          });
+        }
+      }
+
+      const userByUid = new Map(usersList.map((u) => [u.uid, u]));
+      for (const d of dRes.rows) {
+        const uid = String(d.user_uid || '');
+        const owner = userByUid.get(uid);
+        if (String(d.status || '').toUpperCase() === 'COMPLETED' && uid) {
+          depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
+        }
+        paymentsList.push({
+          id: Number(d.id),
+          userUid: uid || undefined,
+          userName: owner?.displayName,
+          userEmail: owner?.email,
+          idempotencyKey: String(d.idempotency_key),
+          provider: 'MPESA',
+          environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+          phone: String(d.phone),
+          amountKes: Number(d.amount_kes),
+          currency: 'KES',
+          checkoutRequestId: String(d.checkout_request_id),
+          merchantRequestId: String(d.merchant_request_id || ''),
+          mpesaReceipt: d.mpesa_receipt ? String(d.mpesa_receipt) : null,
+          resultCode: d.status === 'COMPLETED' ? 0 : null,
+          resultDesc: d.result_desc ? String(d.result_desc) : null,
+          status: String(d.status || 'PENDING'),
+          accountCreditType: 'SANDBOX_CASH',
+          createdAt: new Date(d.created_at).toISOString(),
+        });
+      }
+
+      const sbDepRes = await pool
+        .query('SELECT * FROM public.mpesa_deposits ORDER BY created_at DESC LIMIT 500')
+        .catch(() => null);
+      if (sbDepRes && Array.isArray(sbDepRes.rows)) {
+        const seenChk = new Set(paymentsList.map((p) => String(p.checkoutRequestId || '')));
+        for (const d of sbDepRes.rows) {
+          const chk = String(d.checkout_request_id || '');
+          if (chk && seenChk.has(chk)) continue;
+          const uid = d.user_id ? String(d.user_id) : '';
+          const owner = uid ? userByUid.get(uid) : undefined;
+          if (String(d.status || '').toUpperCase() === 'COMPLETED' && uid) {
+            depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
+          }
+          paymentsList.push({
+            id: Number(d.id),
+            userUid: uid || undefined,
+            userName: owner?.displayName,
+            userEmail: owner?.email,
+            idempotencyKey: String(d.idempotency_key),
+            provider: 'MPESA',
+            environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+            phone: String(d.phone),
+            amountKes: Number(d.amount_kes),
+            currency: 'KES',
+            checkoutRequestId: chk,
+            merchantRequestId: String(d.merchant_request_id || ''),
+            mpesaReceipt: d.mpesa_receipt ? String(d.mpesa_receipt) : null,
+            resultCode: d.status === 'COMPLETED' ? 0 : null,
+            resultDesc: d.result_desc ? String(d.result_desc) : null,
+            status: String(d.status || 'PENDING'),
+            accountCreditType: 'SANDBOX_CASH',
+            createdAt: new Date(d.created_at).toISOString(),
+          });
+        }
+      }
+
+      withdrawalsList = wRes.rows.map((w) => {
+        const uid = String(w.user_uid || '');
+        const owner = userByUid.get(uid);
+        return {
+          id: Number(w.id),
+          userUid: uid || undefined,
+          userName: owner?.displayName,
+          userEmail: owner?.email,
+          referenceCode: String(w.reference_code),
+          phone: String(w.phone),
+          grossAmountKes: Number(w.gross_amount_kes),
+          taxAmountKes: Number(w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2))),
+          netPayoutKes: Number(w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2))),
+          processingWindow: String(w.processing_window || '3-5 hours'),
+          status: String(w.status || 'PROCESSING'),
+          createdAt: new Date(w.created_at).toISOString(),
+        };
+      });
+    } else {
+      dataWarning =
+        'PostgreSQL connection string was detected, but the database could not be reached. Verify DATABASE_URL / POSTGRES_URL in Vercel Environment Variables and redeploy.';
     }
   } else {
     dataWarning =
-      'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured on this server yet.';
+      'No cloud database environment variables are active on this Vercel server yet. Add SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY (or connect a Postgres database via DATABASE_URL / POSTGRES_URL) in Vercel Project Settings -> Environment Variables, then click Redeploy.';
   }
 
-  // Merge any accounts registered in serverless memory so no registered user is ever hidden
+  // Merge any accounts & deposits recorded in warm serverless memory so nothing is hidden
   const existingEmails = new Set(usersList.map((u) => u.email.toLowerCase()));
   for (const rec of serverlessAccounts.values()) {
     if (existingEmails.has(rec.email.toLowerCase())) continue;
@@ -2866,9 +3711,39 @@ app.get('/api/admin/overview', async (req, res) => {
         source: 'session',
       }),
       phone: rec.phone,
+      referredByCode: rec.referredByCode ?? null,
       demoBalance: typeof rec.demoBalance === 'number' ? rec.demoBalance : 10000,
       sandboxCashBalance: typeof rec.realBalance === 'number' ? rec.realBalance : 0,
       createdAt: rec.createdAt,
+    });
+  }
+
+  const existingCheckouts = new Set(paymentsList.map((p) => String(p.checkoutRequestId || '')));
+  for (const dep of serverlessDeposits.values()) {
+    if (existingCheckouts.has(dep.checkoutRequestId)) continue;
+    existingCheckouts.add(dep.checkoutRequestId);
+    if (dep.status === 'COMPLETED' && dep.userUid) {
+      depositsByUid.set(dep.userUid, (depositsByUid.get(dep.userUid) || 0) + dep.amountKes);
+    }
+    paymentsList.unshift({
+      id: dep.id,
+      userUid: dep.userUid,
+      userName: dep.userName,
+      userEmail: dep.userEmail,
+      idempotencyKey: dep.idempotencyKey,
+      provider: 'MPESA',
+      environment: dep.environment,
+      phone: dep.phone,
+      amountKes: dep.amountKes,
+      currency: 'KES',
+      checkoutRequestId: dep.checkoutRequestId,
+      merchantRequestId: dep.merchantRequestId,
+      mpesaReceipt: dep.mpesaReceipt,
+      resultCode: dep.status === 'COMPLETED' ? 0 : null,
+      resultDesc: dep.resultDesc,
+      status: dep.status,
+      accountCreditType: 'SANDBOX_CASH',
+      createdAt: dep.createdAt,
     });
   }
 
@@ -2998,6 +3873,15 @@ app.get('/api/admin/overview', async (req, res) => {
     dataSource,
     dataWarning,
     mpesaEnv: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+    configStatus: {
+      hasSupabaseUrl: Boolean(SUPABASE_URL && SUPABASE_URL.startsWith('https://')),
+      hasSupabaseAnonKey: Boolean(SUPABASE_ANON_KEY && SUPABASE_ANON_KEY.length >= 20),
+      hasSupabaseServiceKey: Boolean(SUPABASE_SERVICE_KEY && SUPABASE_SERVICE_KEY.length >= 20),
+      serviceKeyPrefixedWithVite,
+      hasPostgresUrl: isPostgresEnabled,
+      mpesaConfigured: darajaCfg.hasCreds,
+      mpesaEnv: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+    },
     kpis: {
       totalUsers: usersList.length,
       activeUsers: usersList.filter((u) => u.status === 'ACTIVE').length,
@@ -3166,6 +4050,34 @@ app.patch('/api/admin/users/:id', async (req, res) => {
       res.json({ ok: true, user: data });
       return;
     }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool && (targetUid || targetEmail)) {
+      const sets: string[] = ['updated_at = NOW()'];
+      const vals: unknown[] = [];
+      if (updates.status) {
+        vals.push(updates.status);
+        sets.push(`status = $${vals.length}`);
+      }
+      if (updates.kyc_status) {
+        vals.push(updates.kyc_status);
+        sets.push(`kyc_status = $${vals.length}`);
+      }
+      if (updates.role) {
+        vals.push(updates.role);
+        sets.push(`role = $${vals.length}`);
+      }
+      const whereClause = targetUid ? `uid = $${vals.length + 1}` : `LOWER(email) = $${vals.length + 1}`;
+      vals.push(targetUid || targetEmail);
+      const upd = await pool
+        .query(`UPDATE avx_users SET ${sets.join(', ')} WHERE ${whereClause} RETURNING uid, email, status, kyc_status, role`, vals)
+        .catch(() => null);
+      if (upd && upd.rows.length > 0) {
+        recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'avx_users', String(upd.rows[0].uid));
+        res.json({ ok: true, user: upd.rows[0] });
+        return;
+      }
+    }
   }
 
   recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'users', targetUid || req.params.id);
@@ -3258,6 +4170,52 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
       }
       recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'mpesa_deposits', String(id));
       res.json({ ok: true, id, status, data });
+      return;
+    }
+  } else if (isPostgresEnabled) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const exRes = await pool
+        .query('SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE id = $1 LIMIT 1', [id])
+        .catch(() => null);
+      const existing = exRes?.rows?.[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Deposit record not found.' });
+        return;
+      }
+      if (existing.status !== 'PENDING') {
+        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+        return;
+      }
+      const finalReceipt =
+        status === 'COMPLETED'
+          ? receipt || existing.mpesa_receipt || `ADM${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+          : existing.mpesa_receipt;
+      const upd = await pool
+        .query(
+          `UPDATE avx_mpesa_deposits SET status = $1, mpesa_receipt = $2, result_desc = $3 WHERE id = $4 AND status = 'PENDING' RETURNING id`,
+          [
+            status,
+            finalReceipt,
+            status === 'COMPLETED' ? 'Verified and credited by administrator.' : 'Marked failed by administrator.',
+            id,
+          ],
+        )
+        .catch(() => null);
+      if (!upd || upd.rows.length === 0) {
+        res.status(400).json({ error: 'Deposit already processed.' });
+        return;
+      }
+      if (status === 'COMPLETED') {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [Number(existing.amount_kes), existing.user_uid],
+          )
+          .catch(() => undefined);
+      }
+      recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'avx_mpesa_deposits', String(id));
+      res.json({ ok: true, id, status, mpesaReceipt: finalReceipt });
       return;
     }
   }
@@ -3456,9 +4414,20 @@ app.get('/api/admin/diagnostics', async (req, res) => {
       dbOk = false;
       dbDetail = 'Supabase connection failed';
     }
+  } else if (isPostgresEnabled) {
+    const dbStart = Date.now();
+    const pool = await ensurePgTables();
+    dbLatencyMs = Date.now() - dbStart;
+    if (pool) {
+      dbOk = true;
+      dbDetail = `PostgreSQL database verified in ${dbLatencyMs}ms`;
+    } else {
+      dbOk = false;
+      dbDetail = 'PostgreSQL connection failed — verify DATABASE_URL / POSTGRES_URL';
+    }
   } else {
-    dbOk = true;
-    dbDetail = 'Vercel Serverless API active (connect Supabase env vars for cloud PostgreSQL)';
+    dbOk = false;
+    dbDetail = 'No cloud database env vars configured on Vercel (add SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_SERVICE_ROLE_KEY or POSTGRES_URL and redeploy)';
   }
 
   const mem = process.memoryUsage();

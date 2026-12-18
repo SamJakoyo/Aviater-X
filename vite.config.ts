@@ -4,23 +4,46 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const cleanBuildEnv = (val?: string): string => {
+  if (!val) return '';
+  let s = val.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(/[\r\n]+/g, '');
+};
+
 export default defineConfig(() => {
-  const publicSupabaseUrl =
+  const rawUrl = cleanBuildEnv(
     process.env.VITE_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    '';
-  const publicSupabaseAnonKey =
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.PUBLIC_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      process.env.SUPABASE_PROJECT_URL ||
+      (process.env.SUPABASE_PROJECT_REF
+        ? `https://${cleanBuildEnv(process.env.SUPABASE_PROJECT_REF)}.supabase.co`
+        : ''),
+  ).replace(/\/+$/, '');
+  const publicSupabaseUrl =
+    rawUrl && !rawUrl.startsWith('http://') && !rawUrl.startsWith('https://') && rawUrl.includes('.supabase.co')
+      ? `https://${rawUrl}`
+      : rawUrl;
+  const publicSupabaseAnonKey = cleanBuildEnv(
     process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    '';
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+      process.env.PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+      '',
+  );
 
   return {
-    envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
+    envPrefix: ['VITE_', 'NEXT_PUBLIC_', 'PUBLIC_'],
     define: {
       __SUPABASE_PUBLIC_URL__: JSON.stringify(publicSupabaseUrl),
       __SUPABASE_PUBLIC_ANON_KEY__: JSON.stringify(publicSupabaseAnonKey),

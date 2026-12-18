@@ -15,21 +15,41 @@ const INFLUENCER_REVENUE_RATE = 0.35;
 declare const __SUPABASE_PUBLIC_URL__: string;
 declare const __SUPABASE_PUBLIC_ANON_KEY__: string;
 
+const cleanClientEnv = (val?: string): string => {
+  if (!val) return '';
+  let s = val.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+};
+
 const env = import.meta.env as Record<string, string | undefined>;
-const rawUrl = (
+const rawUrlCandidate = cleanClientEnv(
   env.VITE_SUPABASE_URL ||
-  env.NEXT_PUBLIC_SUPABASE_URL ||
-  (typeof __SUPABASE_PUBLIC_URL__ !== 'undefined' ? __SUPABASE_PUBLIC_URL__ : '') ||
-  ''
-).trim();
-const rawAnonKey = (
+    env.NEXT_PUBLIC_SUPABASE_URL ||
+    env.PUBLIC_SUPABASE_URL ||
+    (typeof __SUPABASE_PUBLIC_URL__ !== 'undefined' ? __SUPABASE_PUBLIC_URL__ : '') ||
+    '',
+).replace(/\/+$/, '');
+const rawUrl =
+  rawUrlCandidate &&
+  !rawUrlCandidate.startsWith('http://') &&
+  !rawUrlCandidate.startsWith('https://') &&
+  rawUrlCandidate.includes('.supabase.co')
+    ? `https://${rawUrlCandidate}`
+    : rawUrlCandidate;
+const rawAnonKey = cleanClientEnv(
   env.VITE_SUPABASE_ANON_KEY ||
-  env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-  env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-  (typeof __SUPABASE_PUBLIC_ANON_KEY__ !== 'undefined' ? __SUPABASE_PUBLIC_ANON_KEY__ : '') ||
-  ''
-).trim();
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    env.VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+    env.PUBLIC_SUPABASE_ANON_KEY ||
+    (typeof __SUPABASE_PUBLIC_ANON_KEY__ !== 'undefined' ? __SUPABASE_PUBLIC_ANON_KEY__ : '') ||
+    '',
+);
 
 function isValidHttpsUrl(val: string): boolean {
   try {
