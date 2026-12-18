@@ -24,7 +24,8 @@ import {
   CheckCircle2,
   AlertCircle,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch, extractErrorMessage, isStaticHost404, parseJsonSafe } from '../lib/firebase.ts';
+import { computeLocalNextOddPrediction, localAviatorEngine } from '../lib/localAviatorEngine.ts';
 import type {
   AIReportItem,
   AnalyticsSummary,
@@ -86,18 +87,26 @@ export default function AIIntelligenceView({
   const displayedPrediction = aiPrediction ?? liveBaseline;
 
   const fetchLiveSignal = useCallback(async () => {
+    if (localAviatorEngine.isRunning()) {
+      setLiveBaseline(computeLocalNextOddPrediction(aviator.recentCrashes));
+      return;
+    }
     try {
       const res = await fetch('/api/ai/predict');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.prediction) {
-          setLiveBaseline(data.prediction);
-        }
+      const { parsed: data, rawText } = await parseJsonSafe<{ prediction?: NextOddPrediction }>(res);
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+        setLiveBaseline(computeLocalNextOddPrediction(aviator.recentCrashes));
+        return;
+      }
+      if (res.ok && data?.prediction) {
+        setLiveBaseline(data.prediction);
       }
     } catch {
-      // Quiet retry on next round
+      if (aviator.recentCrashes.length > 0) {
+        setLiveBaseline(computeLocalNextOddPrediction(aviator.recentCrashes));
+      }
     }
-  }, []);
+  }, [aviator.recentCrashes]);
 
   // Refresh background statistical baseline without overwriting user's AI prediction
   useEffect(() => {
@@ -107,9 +116,9 @@ export default function AIIntelligenceView({
   const loadReports = useCallback(async () => {
     try {
       const res = await fetch('/api/ai/reports');
-      if (res.ok) {
-        const data = await res.json();
-        setReports(data.reports || []);
+      const { parsed: data } = await parseJsonSafe<{ reports?: AIReportItem[] }>(res);
+      if (res.ok && data?.reports) {
+        setReports(data.reports);
       }
     } catch {
       // Quiet
@@ -138,13 +147,32 @@ export default function AIIntelligenceView({
     setPredictError(null);
     setStatusNotice(null);
     try {
-      const res = await authFetch('/api/ai/predict', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        setPredictError(data.error || 'Could not run AI odd analysis.');
+      if (localAviatorEngine.isRunning()) {
+        const localPred = computeLocalNextOddPrediction(aviator.recentCrashes, 'STATISTICAL');
+        setAiPrediction(localPred);
+        setStatusNotice(
+          `Next-Odd Signal ready (${localPred.estimatedOdd.toFixed(2)}x · Safe Exit ${localPred.safeCashout.toFixed(2)}x).`,
+        );
         return;
       }
-      if (data.prediction) {
+      const res = await authFetch('/api/ai/predict', { method: 'POST' });
+      const { parsed: data, rawText } = await parseJsonSafe<{
+        prediction?: NextOddPrediction;
+        error?: unknown;
+      }>(res);
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+        const localPred = computeLocalNextOddPrediction(aviator.recentCrashes, 'STATISTICAL');
+        setAiPrediction(localPred);
+        setStatusNotice(
+          `Next-Odd Signal ready (${localPred.estimatedOdd.toFixed(2)}x · Safe Exit ${localPred.safeCashout.toFixed(2)}x).`,
+        );
+        return;
+      }
+      if (!res.ok) {
+        setPredictError(extractErrorMessage(data?.error, 'Could not run AI odd analysis.'));
+        return;
+      }
+      if (data?.prediction) {
         setAiPrediction(data.prediction);
         setStatusNotice(
           `AI Next-Odd Prediction ready (${data.prediction.estimatedOdd.toFixed(2)}x · Safe Exit ${data.prediction.safeCashout.toFixed(2)}x).`,

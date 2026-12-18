@@ -15,8 +15,9 @@ import {
   BrainCircuit,
   Sparkles,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch, extractErrorMessage, isStaticHost404, parseJsonSafe } from '../lib/firebase.ts';
 import { soundEngine } from '../lib/audio.ts';
+import { computeLocalNextOddPrediction, localAviatorEngine } from '../lib/localAviatorEngine.ts';
 import type { AviatorSnapshot, NextOddPrediction, UserProfile } from '../types.ts';
 
 interface AviatorGameViewProps {
@@ -361,16 +362,32 @@ export default function AviatorGameView({
 
   useEffect(() => {
     let cancelled = false;
+    if (localAviatorEngine.isRunning()) {
+      setLiveSignal(computeLocalNextOddPrediction(aviator.recentCrashes));
+      return () => {
+        cancelled = true;
+      };
+    }
     fetch('/api/ai/predict')
-      .then((r) => (r.ok ? r.json() : null))
+      .then(async (r) => {
+        const { parsed, rawText } = await parseJsonSafe<{ prediction?: NextOddPrediction }>(r);
+        if (isStaticHost404(r, rawText, parsed as Record<string, unknown> | null)) {
+          return { prediction: computeLocalNextOddPrediction(aviator.recentCrashes) };
+        }
+        return r.ok ? parsed : null;
+      })
       .then((data) => {
         if (!cancelled && data?.prediction) setLiveSignal(data.prediction);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled && aviator.recentCrashes.length > 0) {
+          setLiveSignal(computeLocalNextOddPrediction(aviator.recentCrashes));
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [aviator.roundNumber]);
+  }, [aviator.roundNumber, aviator.recentCrashes]);
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const prevPhaseRef = useRef(aviator.phase);
@@ -460,6 +477,25 @@ export default function AviatorGameView({
       soundEngine.playClick();
 
       try {
+        if (localAviatorEngine.isRunning()) {
+          const placed = localAviatorEngine.placeBet({
+            uid: user?.uid || guestId,
+            displayName: user?.displayName || 'Guest Pilot',
+            slot,
+            stake: cfg.stake,
+            accountType: user ? accountType : 'DEMO',
+            autoCashoutAt: cfg.autoCashoutEnabled ? Number(cfg.autoCashoutAt) || null : null,
+          });
+          if (!placed.ok) {
+            setNotice({ type: 'err', text: placed.error });
+            return;
+          }
+          if (!user) {
+            onGuestBalanceChange(-cfg.stake);
+          }
+          return;
+        }
+
         const res = await authFetch('/api/aviator/bet', {
           method: 'POST',
           body: JSON.stringify({
@@ -471,9 +507,25 @@ export default function AviatorGameView({
             guestName: 'Guest Pilot',
           }),
         });
-        const data = await res.json();
+        const { parsed: data, rawText } = await parseJsonSafe<{ error?: unknown }>(res);
+        if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+          const placed = localAviatorEngine.placeBet({
+            uid: user?.uid || guestId,
+            displayName: user?.displayName || 'Guest Pilot',
+            slot,
+            stake: cfg.stake,
+            accountType: user ? accountType : 'DEMO',
+            autoCashoutAt: cfg.autoCashoutEnabled ? Number(cfg.autoCashoutAt) || null : null,
+          });
+          if (!placed.ok) {
+            setNotice({ type: 'err', text: placed.error });
+            return;
+          }
+          if (!user) onGuestBalanceChange(-cfg.stake);
+          return;
+        }
         if (!res.ok) {
-          setNotice({ type: 'err', text: data.error || 'Could not place bet.' });
+          setNotice({ type: 'err', text: extractErrorMessage(data?.error, 'Could not place bet.') });
           return;
         }
         if (!user) {
@@ -521,6 +573,27 @@ export default function AviatorGameView({
     updateSlot(slot, { submitting: true });
     setNotice(null);
     try {
+      if (localAviatorEngine.isRunning()) {
+        const result = localAviatorEngine.cashOut({
+          uid: user?.uid || guestId,
+          slot,
+        });
+        if (!result.ok) {
+          setNotice({ type: 'err', text: result.error });
+          return;
+        }
+        soundEngine.playCashout();
+        if (!user && result.bet.payout) {
+          onGuestBalanceChange(result.bet.payout);
+        }
+        setWinBanner({
+          mult: result.bet.cashoutMultiplier || aviator.multiplier,
+          payout: result.bet.payout,
+        });
+        setTimeout(() => setWinBanner(null), 4000);
+        return;
+      }
+
       const res = await authFetch('/api/aviator/cashout', {
         method: 'POST',
         body: JSON.stringify({
@@ -529,9 +602,30 @@ export default function AviatorGameView({
           guestName: 'Guest Pilot',
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setNotice({ type: 'err', text: data.error || 'Cashout window closed.' });
+      const { parsed: data, rawText } = await parseJsonSafe<{
+        bet?: { cashoutMultiplier: number; payout: number };
+        error?: unknown;
+      }>(res);
+      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
+        const result = localAviatorEngine.cashOut({
+          uid: user?.uid || guestId,
+          slot,
+        });
+        if (!result.ok) {
+          setNotice({ type: 'err', text: result.error });
+          return;
+        }
+        soundEngine.playCashout();
+        if (!user && result.bet.payout) onGuestBalanceChange(result.bet.payout);
+        setWinBanner({
+          mult: result.bet.cashoutMultiplier || aviator.multiplier,
+          payout: result.bet.payout,
+        });
+        setTimeout(() => setWinBanner(null), 4000);
+        return;
+      }
+      if (!res.ok || !data?.bet) {
+        setNotice({ type: 'err', text: extractErrorMessage(data?.error, 'Cashout window closed.') });
         return;
       }
       soundEngine.playCashout();

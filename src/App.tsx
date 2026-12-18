@@ -16,6 +16,7 @@ import {
   onSupabaseAuthChange,
   supabaseLoadSessionData,
 } from './lib/supabase.ts';
+import { computeLocalAnalytics, localAviatorEngine } from './lib/localAviatorEngine.ts';
 import Navbar from './components/Navbar.tsx';
 import LandingPage from './components/LandingPage.tsx';
 import DashboardView from './components/DashboardView.tsx';
@@ -112,11 +113,18 @@ export default function App() {
   const fetchAnalytics = useCallback(async () => {
     try {
       const res = await fetch('/api/analytics/summary');
-      if (res.ok) {
-        setAnalytics(await res.json());
+      const { parsed, rawText } = await parseJsonSafe<AnalyticsSummary>(res);
+      if (isStaticHost404(res, rawText, parsed as Record<string, unknown> | null)) {
+        setAnalytics(computeLocalAnalytics(localAviatorEngine.getRecentCrashes()));
+        return;
+      }
+      if (res.ok && parsed) {
+        setAnalytics(parsed);
       }
     } catch {
-      // Quiet retry on next interaction
+      if (localAviatorEngine.isRunning()) {
+        setAnalytics(computeLocalAnalytics(localAviatorEngine.getRecentCrashes()));
+      }
     }
   }, []);
 
@@ -265,15 +273,49 @@ export default function App() {
     };
   }, [fetchBootstrap, fetchAnalytics, refreshUserAccount]);
 
-  // Real-time WebSocket client for Aviator rounds, live chat & payment updates
+  // Real-time WebSocket client for Aviator rounds, with automatic local flight engine fallback on static hosts
   useEffect(() => {
     let closed = false;
+    let openedOnce = false;
+    let failedAttempts = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const startLocalFallback = () => {
+      if (closed || localAviatorEngine.isRunning()) return;
+      localAviatorEngine.start({
+        onSnapshot: (snap) => {
+          if (!closed) setAviator(snap);
+        },
+        onCrash: (crashes) => {
+          if (!closed) setAnalytics(computeLocalAnalytics(crashes));
+        },
+        onBalanceDelta: (delta, acctType) => {
+          if (acctType === 'DEMO' && !userUidRef.current) {
+            handleGuestBalanceChange(delta);
+          }
+        },
+      });
+    };
+
     const connect = () => {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/aviator`);
+      if (closed) return;
+      let ws: WebSocket;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws/aviator`);
+      } catch {
+        startLocalFallback();
+        return;
+      }
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        openedOnce = true;
+        failedAttempts = 0;
+        if (localAviatorEngine.isRunning()) {
+          localAviatorEngine.stop();
+        }
+      };
 
       ws.onmessage = (event) => {
         try {
@@ -326,23 +368,40 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (!closed) {
+        if (closed) return;
+        if (!openedOnce) {
+          failedAttempts += 1;
+          // Static hosts (e.g. Vercel) do not support WebSockets — activate live local engine right away
+          startLocalFallback();
+          if (failedAttempts < 2) {
+            reconnectTimer = setTimeout(connect, 4000);
+          }
+        } else {
           reconnectTimer = setTimeout(connect, 2200);
         }
       };
     };
 
     connect();
+    // Safety net: if WebSocket has neither opened nor closed within 1.5s, start local engine so chart never stalls
+    const bootGuard = setTimeout(() => {
+      if (!openedOnce && !closed) {
+        startLocalFallback();
+      }
+    }, 1500);
+
     return () => {
       closed = true;
+      clearTimeout(bootGuard);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
+      localAviatorEngine.stop();
     };
   }, [fetchAnalytics, refreshUserAccount]);
 
   // Smooth local countdown interpolation during BETTING phase
   useEffect(() => {
-    if (aviator.phase !== 'BETTING') return;
+    if (aviator.phase !== 'BETTING' || localAviatorEngine.isRunning()) return;
     const timer = setInterval(() => {
       setAviator((prev) =>
         prev.phase === 'BETTING'
@@ -383,6 +442,8 @@ export default function App() {
           text,
         }),
       );
+    } else if (localAviatorEngine.isRunning()) {
+      localAviatorEngine.sendChat(user?.displayName || 'Guest Pilot', text);
     }
   };
 
