@@ -1067,40 +1067,38 @@ function normalizeKenyanPhoneServerless(raw: string): string | null {
   return null;
 }
 
+function cleanEnvValue(val: string | undefined): string {
+  if (!val) return '';
+  let s = val.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(/[\r\n]+/g, '');
+}
+
 function getServerlessDarajaConfig() {
-  const consumerKey = (
-    process.env['MPESA_CONSUMER_KEY'] ||
-    process.env['DARAJA_CONSUMER_KEY'] ||
-    ''
-  ).trim();
-  const consumerSecret = (
-    process.env['MPESA_CONSUMER_SECRET'] ||
-    process.env['DARAJA_CONSUMER_SECRET'] ||
-    ''
-  ).trim();
-  const shortcode = (
+  const consumerKey = cleanEnvValue(
+    process.env['MPESA_CONSUMER_KEY'] || process.env['DARAJA_CONSUMER_KEY'],
+  );
+  const consumerSecret = cleanEnvValue(
+    process.env['MPESA_CONSUMER_SECRET'] || process.env['DARAJA_CONSUMER_SECRET'],
+  );
+  const shortcode = cleanEnvValue(
     process.env['MPESA_SHORTCODE'] ||
-    process.env['MPESA_BUSINESS_SHORTCODE'] ||
-    process.env['MPESA_PAYBILL'] ||
-    process.env['DARAJA_SHORTCODE'] ||
-    ''
-  ).trim();
-  const partyB = (
-    process.env['MPESA_PARTY_B'] ||
-    process.env['MPESA_TILL_NUMBER'] ||
-    shortcode
-  ).trim();
-  const passkey = (
-    process.env['MPESA_PASSKEY'] ||
-    process.env['DARAJA_PASSKEY'] ||
-    ''
-  ).trim();
+      process.env['MPESA_BUSINESS_SHORTCODE'] ||
+      process.env['MPESA_PAYBILL'] ||
+      process.env['DARAJA_SHORTCODE'],
+  );
+  const partyB =
+    cleanEnvValue(process.env['MPESA_PARTY_B'] || process.env['MPESA_TILL_NUMBER']) || shortcode;
+  const passkey = cleanEnvValue(process.env['MPESA_PASSKEY'] || process.env['DARAJA_PASSKEY']);
+  const txTypeEnv = cleanEnvValue(process.env['MPESA_TRANSACTION_TYPE']);
   const transactionType =
-    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline' ||
-    Boolean(process.env['MPESA_TILL_NUMBER'] && !process.env['MPESA_TRANSACTION_TYPE'])
+    txTypeEnv === 'CustomerBuyGoodsOnline' ||
+    Boolean(cleanEnvValue(process.env['MPESA_TILL_NUMBER']) && !txTypeEnv)
       ? 'CustomerBuyGoodsOnline'
       : 'CustomerPayBillOnline';
-  const isProd = (process.env['MPESA_ENV'] || '').trim().toLowerCase() === 'production';
+  const isProd = cleanEnvValue(process.env['MPESA_ENV']).toLowerCase() === 'production';
   const baseUrl = isProd ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke';
 
   const missing: string[] = [];
@@ -1161,27 +1159,75 @@ function verifyMpesaPayload(token: string): SignedMpesaPayload | null {
   }
 }
 
-async function fetchServerlessDarajaToken(): Promise<string> {
-  const cfg = getServerlessDarajaConfig();
-  const res = await fetch(`${cfg.baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+async function requestDarajaOAuthAt(
+  baseUrl: string,
+  consumerKey: string,
+  consumerSecret: string,
+): Promise<{ ok: boolean; status: number; accessToken?: string; detail?: string }> {
+  const basic = Buffer.from(`${consumerKey}:${consumerSecret}`, 'utf8').toString('base64');
+  const res = await fetch(`${baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+    method: 'GET',
     headers: {
-      Authorization: `Basic ${Buffer.from(`${cfg.consumerKey}:${cfg.consumerSecret}`).toString('base64')}`,
+      Authorization: `Basic ${basic}`,
+      Accept: 'application/json',
+      'Cache-Control': 'no-cache',
     },
   });
-  if (!res.ok) {
-    throw new Error(`Safaricom Daraja OAuth failed (HTTP ${res.status}). Check MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET.`);
+  const text = await res.text();
+  let parsed: { access_token?: string; errorMessage?: string; fault?: { faultstring?: string } } = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    // Non-JSON response body
   }
-  const json = (await res.json()) as { access_token?: string };
-  if (!json.access_token) {
-    throw new Error('Safaricom Daraja returned an empty access token.');
+  if (res.ok && parsed.access_token) {
+    return { ok: true, status: res.status, accessToken: parsed.access_token };
   }
-  return json.access_token;
+  return {
+    ok: false,
+    status: res.status,
+    detail: parsed.errorMessage || parsed.fault?.faultstring || text.slice(0, 140) || undefined,
+  };
+}
+
+async function fetchServerlessDarajaToken(): Promise<{
+  accessToken: string;
+  baseUrl: string;
+  resolvedEnv: 'PRODUCTION' | 'SANDBOX';
+}> {
+  const cfg = getServerlessDarajaConfig();
+  const primaryUrl = cfg.baseUrl;
+  const primaryEnv: 'PRODUCTION' | 'SANDBOX' = cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
+  const alternateUrl = cfg.isProd
+    ? 'https://sandbox.safaricom.co.ke'
+    : 'https://api.safaricom.co.ke';
+  const alternateEnv: 'PRODUCTION' | 'SANDBOX' = cfg.isProd ? 'SANDBOX' : 'PRODUCTION';
+
+  const primary = await requestDarajaOAuthAt(primaryUrl, cfg.consumerKey, cfg.consumerSecret);
+  if (primary.ok && primary.accessToken) {
+    return { accessToken: primary.accessToken, baseUrl: primaryUrl, resolvedEnv: primaryEnv };
+  }
+
+  // If Safaricom returned 400/401, automatically test the alternate official Daraja host
+  // so an MPESA_ENV mismatch (sandbox keys with production env, or vice versa) works immediately.
+  if (primary.status === 400 || primary.status === 401) {
+    const alt = await requestDarajaOAuthAt(alternateUrl, cfg.consumerKey, cfg.consumerSecret);
+    if (alt.ok && alt.accessToken) {
+      return { accessToken: alt.accessToken, baseUrl: alternateUrl, resolvedEnv: alternateEnv };
+    }
+  }
+
+  const detailSuffix = primary.detail ? ` (${primary.detail})` : '';
+  throw new Error(
+    `Safaricom Daraja OAuth rejected credentials on both production and sandbox (HTTP ${primary.status})${detailSuffix}. Double-check that MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET are copied directly from your Daraja app (not swapped, no extra spaces).`,
+  );
 }
 
 function buildDarajaAuthBlock(shortcode: string, passkey: string): { timestamp: string; password: string } {
-  const now = new Date();
+  // Safaricom Daraja expects East Africa Time (EAT, UTC+3) formatted as YYYYMMDDHHmmss
+  const eat = new Date(Date.now() + 3 * 60 * 60 * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  const timestamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+  const timestamp = `${eat.getUTCFullYear()}${pad(eat.getUTCMonth() + 1)}${pad(eat.getUTCDate())}${pad(eat.getUTCHours())}${pad(eat.getUTCMinutes())}${pad(eat.getUTCSeconds())}`;
   const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
   return { timestamp, password };
 }
@@ -1191,21 +1237,27 @@ async function sendServerlessDarajaStkPush(params: {
   amountKes: number;
   accountRef: string;
   originUrl: string;
-}): Promise<{ CheckoutRequestID: string; MerchantRequestID: string; CustomerMessage: string }> {
+}): Promise<{
+  CheckoutRequestID: string;
+  MerchantRequestID: string;
+  CustomerMessage: string;
+  resolvedEnv: 'PRODUCTION' | 'SANDBOX';
+}> {
   const cfg = getServerlessDarajaConfig();
-  const callbackSecret = (process.env['MPESA_CALLBACK_SECRET'] || '').trim();
+  const callbackSecret = cleanEnvValue(process.env['MPESA_CALLBACK_SECRET']);
   const callbackUrl =
-    (process.env['MPESA_CALLBACK_URL'] || '').trim() ||
+    cleanEnvValue(process.env['MPESA_CALLBACK_URL']) ||
     `${params.originUrl.replace(/\/$/, '')}/api/payments/mpesa/callback${callbackSecret ? `?token=${encodeURIComponent(callbackSecret)}` : ''}`;
 
-  const token = await fetchServerlessDarajaToken();
+  const { accessToken, baseUrl, resolvedEnv } = await fetchServerlessDarajaToken();
   const { timestamp, password } = buildDarajaAuthBlock(cfg.shortcode, cfg.passkey);
 
-  const res = await fetch(`${cfg.baseUrl}/mpesa/stkpush/v1/processrequest`, {
+  const res = await fetch(`${baseUrl}/mpesa/stkpush/v1/processrequest`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
+      Accept: 'application/json',
     },
     body: JSON.stringify({
       BusinessShortCode: cfg.shortcode,
@@ -1244,6 +1296,7 @@ async function sendServerlessDarajaStkPush(params: {
     CustomerMessage:
       data.CustomerMessage ||
       'M-PESA STK Push sent to your phone. Enter your M-PESA PIN on your handset to complete.',
+    resolvedEnv,
   };
 }
 
@@ -1255,13 +1308,14 @@ async function queryServerlessDarajaStatus(checkoutRequestId: string): Promise<{
   const cfg = getServerlessDarajaConfig();
   if (!cfg.hasCreds) return null;
   try {
-    const token = await fetchServerlessDarajaToken();
+    const { accessToken, baseUrl } = await fetchServerlessDarajaToken();
     const { timestamp, password } = buildDarajaAuthBlock(cfg.shortcode, cfg.passkey);
-    const res = await fetch(`${cfg.baseUrl}/mpesa/stkpushquery/v1/query`, {
+    const res = await fetch(`${baseUrl}/mpesa/stkpushquery/v1/query`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
       body: JSON.stringify({
         BusinessShortCode: cfg.shortcode,
@@ -1424,7 +1478,7 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     (process.env['APP_URL'] || '').trim() ||
     (reqHost ? `https://${reqHost.replace(/^https?:\/\//, '')}` : 'https://localhost');
 
-  const environment: 'SANDBOX' | 'PRODUCTION' = cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
+  let environment: 'SANDBOX' | 'PRODUCTION' = cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
   let checkoutRequestId: string;
   let merchantRequestId: string;
   let customerMessage: string;
@@ -1439,6 +1493,7 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     checkoutRequestId = darajaRes.CheckoutRequestID;
     merchantRequestId = darajaRes.MerchantRequestID;
     customerMessage = darajaRes.CustomerMessage;
+    environment = darajaRes.resolvedEnv;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Safaricom Daraja STK Push request failed.';
     res.status(502).json({ error: msg });
