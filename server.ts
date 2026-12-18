@@ -352,7 +352,9 @@ async function startServer() {
       const withHashes = matches.filter((row) => Boolean(row.passwordHash));
       if (withHashes.length === 0) {
         res.status(401).json({
-          error: 'No password is set for this email yet. Switch to Create Account to set your password.',
+          error:
+            'This existing account was created without a password. Click "Activate Password & Sign In" below to set your password now.',
+          needsPasswordSetup: true,
         });
         return;
       }

@@ -24,6 +24,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsPasswordSetup, setNeedsPasswordSetup] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
 
   if (!open) return null;
@@ -31,6 +32,26 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
   const needsEmailConfirmation = Boolean(
     error && error.toLowerCase().includes('email not confirmed'),
   );
+
+  const handleActivateLegacyPassword = async () => {
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const result = await registerWithEmail({
+        email: email.trim().toLowerCase(),
+        password,
+      });
+      setNeedsPasswordSetup(false);
+      await onAuthenticated(result.user);
+      setPassword('');
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to activate password.');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleResendConfirmation = async () => {
     setError(null);
@@ -50,6 +71,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
     e.preventDefault();
     setError(null);
     setInfo(null);
+    setNeedsPasswordSetup(false);
     const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setError('Enter a valid email address.');
@@ -92,6 +114,10 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
       setPassword('');
       onClose();
     } catch (err: unknown) {
+      const typedErr = err as Error & { needsPasswordSetup?: boolean };
+      if (typedErr?.needsPasswordSetup) {
+        setNeedsPasswordSetup(true);
+      }
       setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
     } finally {
       setLoading(false);
@@ -134,6 +160,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                 setMode('login');
                 setError(null);
                 setInfo(null);
+                setNeedsPasswordSetup(false);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 mode === 'login' || mode === 'reset'
@@ -149,6 +176,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                 setMode('register');
                 setError(null);
                 setInfo(null);
+                setNeedsPasswordSetup(false);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 mode === 'register' ? 'bg-[#F12E3B] text-white' : 'text-[#9299A6] hover:text-white'
@@ -159,20 +187,35 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
           </div>
 
           {error && (
-            <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2">
+            <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2.5">
               <div className="flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 text-[#F12E3B] shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
-              {needsEmailConfirmation && (
+              {needsPasswordSetup && (
                 <button
                   type="button"
-                  disabled={resending}
-                  onClick={handleResendConfirmation}
-                  className="text-xs font-semibold text-[#F12E3B] underline hover:text-white cursor-pointer"
+                  disabled={loading}
+                  onClick={handleActivateLegacyPassword}
+                  className="w-full py-2 rounded-md bg-[#28A909] hover:brightness-110 text-white text-xs font-bold cursor-pointer"
                 >
-                  {resending ? 'Sending...' : 'Resend confirmation email'}
+                  Activate Password &amp; Sign In
                 </button>
+              )}
+              {needsEmailConfirmation && (
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={resending}
+                    onClick={handleResendConfirmation}
+                    className="text-xs font-semibold text-[#F12E3B] underline hover:text-white cursor-pointer"
+                  >
+                    {resending ? 'Sending...' : 'Resend confirmation email'}
+                  </button>
+                  <p className="text-[11px] text-[#C5CAD3]">
+                    Tip: In Supabase Dashboard → Authentication → Providers → Email, turning off &ldquo;Confirm email&rdquo; enables instant sign-in.
+                  </p>
+                </div>
               )}
             </div>
           )}

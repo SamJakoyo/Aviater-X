@@ -5,7 +5,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|assets/|src/assets/).*)",
+      "source": "/((?!api/|assets/|src/assets/|favicon\\.svg|favicon\\.ico|robots\\.txt).*)",
       "destination": "/index.html"
     }
   ]

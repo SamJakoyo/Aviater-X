@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#2A1120" />
+      <stop offset="65%" stop-color="#0D111C" />
+      <stop offset="100%" stop-color="#080A10" />
+    </radialGradient>
+    <linearGradient id="ringGrad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5A66" />
+      <stop offset="50%" stop-color="#F12E3B" />
+      <stop offset="100%" stop-color="#9E1420" />
+    </linearGradient>
+    <linearGradient id="jetGrad" x1="14" y1="48" x2="52" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C81928" />
+      <stop offset="60%" stop-color="#F12E3B" />
+      <stop offset="100%" stop-color="#FF7A85" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bgGlow)" />
+  <rect x="3" y="3" width="58" height="58" rx="13" stroke="url(#ringGrad)" stroke-width="2.5" stroke-opacity="0.85" />
+  <circle cx="32" cy="32" r="21" stroke="#F12E3B" stroke-width="1.5" stroke-opacity="0.35" />
+  <path
+    d="M52 14L27.2 26.2L15.4 21.4L10.6 24L19.7 30.7L8.8 38.2L12.9 41.3L25.6 35.3L31.6 43.7L36.1 40.7L33.9 31.3L52 14Z"
+    fill="url(#jetGrad)"
+  />
+  <path
+    d="M52 14L27.2 26.2L33.9 31.3L52 14Z"
+    fill="#FFB3BA"
+    fill-opacity="0.75"
+  />
+</svg>

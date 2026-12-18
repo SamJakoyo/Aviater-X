@@ -314,6 +314,26 @@ function probeWebSocket(): Promise<EndpointDiagnosticResult> {
   });
 }
 
+async function probeFavicon(): Promise<{ ok: boolean; latencyMs: number; detail: string }> {
+  const started = performance.now();
+  try {
+    const res = await fetch('/favicon.svg', { method: 'HEAD', cache: 'no-store' });
+    const latencyMs = Math.round(performance.now() - started);
+    const ct = res.headers.get('content-type') || '';
+    const isSvg = ct.includes('svg') || ct.includes('image');
+    if (res.ok && isSvg) {
+      return { ok: true, latencyMs, detail: `Favicon loaded (HTTP ${res.status}, ${latencyMs}ms)` };
+    }
+    return {
+      ok: false,
+      latencyMs,
+      detail: `Favicon returned HTTP ${res.status} (${ct || 'unknown type'})`,
+    };
+  } catch {
+    return { ok: false, latencyMs: Math.round(performance.now() - started), detail: 'Favicon unreachable' };
+  }
+}
+
 export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
   const [
     healthProbe,
@@ -324,6 +344,7 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
     adminDiagProbe,
     wsProbe,
     sbHealth,
+    faviconProbe,
   ] = await Promise.all([
     probeEndpoint({ id: 'health', label: 'API Health Check', path: '/api/health' }),
     probeEndpoint({ id: 'bootstrap', label: 'Platform Bootstrap', path: '/api/bootstrap', authenticated: true }),
@@ -333,6 +354,7 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
     probeEndpoint({ id: 'admin-diag', label: 'Admin Diagnostics API', path: '/api/admin/diagnostics', authenticated: true }),
     probeWebSocket(),
     supabaseHealthCheck(),
+    probeFavicon(),
   ]);
 
   const isStatic = healthProbe.isStatic404;
@@ -405,18 +427,30 @@ export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
     storageOk = false;
   }
 
-  const isHttps = window.location.protocol === 'https:' || window.location.hostname === 'localhost';
+  const hostname = window.location.hostname;
+  const isHttps = window.location.protocol === 'https:' || hostname === 'localhost';
+  const isPlatformSubdomain =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.vercel.app');
+  const domainTypeLabel = isPlatformSubdomain
+    ? hostname.endsWith('.vercel.app')
+      ? 'Vercel platform subdomain (no custom domain yet)'
+      : hostname.endsWith('.run.app')
+        ? 'Cloud Run platform domain (no custom domain yet)'
+        : 'Local development host'
+    : 'Custom domain active';
   const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
   const checkups: CheckupItem[] = [
     {
-      id: 'tls',
-      name: 'HTTPS / Transport Security',
+      id: 'domain-ssl',
+      name: 'Domain, HTTPS & Favicon',
       category: 'SECURITY',
-      status: isHttps ? 'PASS' : 'WARN',
-      detail: isHttps
-        ? `Origin ${window.location.origin} served securely`
-        : 'Non-HTTPS origin detected',
+      status: isHttps && faviconProbe.ok ? 'PASS' : 'WARN',
+      latencyMs: faviconProbe.latencyMs,
+      detail: `${hostname} · ${domainTypeLabel} · ${isHttps ? 'HTTPS OK' : 'HTTP only'} · ${faviconProbe.detail}`,
     },
     {
       id: 'network',

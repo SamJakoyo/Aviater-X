@@ -616,6 +616,39 @@ app.post('/api/auth/register', async (req, res) => {
   if (isSupabaseEnabled) {
     const sb = createSupabaseForRequest();
     if (sb) {
+      if (SUPABASE_SERVICE_KEY) {
+        const { error: adminErr } = await sb.auth.admin.createUser({
+          email,
+          password,
+          email_confirm: true,
+          user_metadata: { display_name: displayName || email.split('@')[0], phone },
+        });
+        if (adminErr && !adminErr.message.toLowerCase().includes('already')) {
+          res.status(400).json({ error: adminErr.message });
+          return;
+        }
+        const { data: loginData, error: loginErr } = await sb.auth.signInWithPassword({
+          email,
+          password,
+        });
+        if (!loginErr && loginData.user && loginData.session) {
+          const user = buildDefaultUserProfile({
+            uid: loginData.user.id,
+            email,
+            name: displayName || undefined,
+            source: 'supabase',
+          });
+          const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
+          setSessionCookie(res, sessionTok);
+          res.status(201).json({ token: loginData.session.access_token, user });
+          return;
+        }
+        if (adminErr?.message.toLowerCase().includes('already')) {
+          res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+          return;
+        }
+      }
+
       const { data, error } = await sb.auth.signUp({
         email,
         password,
@@ -631,7 +664,8 @@ app.post('/api/auth/register', async (req, res) => {
       }
       if (!data.session) {
         res.status(400).json({
-          error: 'Account created! Please check your email inbox to confirm your address, then sign in.',
+          error:
+            'Account created! Please check your email inbox to confirm your address, or turn off "Confirm email" in Supabase Auth -> Providers -> Email for instant sign-in.',
         });
         return;
       }
@@ -673,11 +707,8 @@ app.post('/api/auth/register', async (req, res) => {
         res.status(201).json({ token: data.idToken || sessionTok, user });
         return;
       }
-      const errMsg = data.error?.message || '';
-      if (errMsg === 'EMAIL_EXISTS') {
-        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
-        return;
-      }
+      // Note: Do NOT hard-fail with 409 on EMAIL_EXISTS because legacy Google-only Firebase accounts
+      // have no password linked — fall back to client PBKDF2 account check/setup so users aren't locked out.
     } catch {
       // Allow client fallback
     }

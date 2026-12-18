@@ -526,6 +526,7 @@ async function postAuthJson(
       user?: UserProfile;
       error?: unknown;
       message?: unknown;
+      needsPasswordSetup?: boolean;
     }>(res);
 
     // If deployed on a static-only host (e.g., Vercel without Express), seamlessly use Firebase/client fallback
@@ -535,7 +536,13 @@ async function postAuthJson(
 
     if (parsed) {
       if (!res.ok) {
-        throw new Error(extractErrorMessage(parsed.error ?? parsed.message, fallbackError));
+        const err = new Error(
+          extractErrorMessage(parsed.error ?? parsed.message, fallbackError),
+        ) as Error & { needsPasswordSetup?: boolean };
+        if (parsed.needsPasswordSetup) {
+          err.needsPasswordSetup = true;
+        }
+        throw err;
       }
       if (!parsed.token || !parsed.user) {
         throw new Error(fallbackError);
@@ -566,16 +573,29 @@ export async function registerWithEmail(params: {
   displayName?: string;
   phone?: string;
 }): Promise<{ token: string; user: UserProfile }> {
+  const normalized = { ...params, email: params.email.trim().toLowerCase() };
   if (isSupabaseConfigured) {
-    const result = await supabaseRegister(params);
-    setSessionToken(result.token);
-    return result;
+    try {
+      // Try server route first (auto-confirms email when SUPABASE_SERVICE_ROLE_KEY is set on Vercel)
+      const serverResult = await postAuthJson(
+        '/api/auth/register',
+        normalized,
+        'Registration failed. Please try again.',
+        () => supabaseRegister(normalized),
+      );
+      setSessionToken(serverResult.token);
+      return serverResult;
+    } catch {
+      const result = await supabaseRegister(normalized);
+      setSessionToken(result.token);
+      return result;
+    }
   }
   return postAuthJson(
     '/api/auth/register',
-    params,
+    normalized,
     'Registration failed. Please try again.',
-    () => fallbackRegisterStaticHost(params),
+    () => fallbackRegisterStaticHost(normalized),
   );
 }
 
