@@ -841,14 +841,25 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
     return { ...init, credentials: 'include', headers };
   };
 
+  const isGet = !init.method || init.method.toUpperCase() === 'GET';
+  const fetchWithBriefRetry = async (token: string | null): Promise<Response> => {
+    try {
+      return await fetch(input, buildRequestInit(token));
+    } catch (err) {
+      if (!isGet) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return fetch(input, buildRequestInit(token));
+    }
+  };
+
   const initialToken = await resolveBearerToken(false);
-  const res = await fetch(input, buildRequestInit(initialToken));
+  const res = await fetchWithBriefRetry(initialToken);
 
   // If server returned 401, force-refresh Supabase/Firebase token once and retry
   if (res.status === 401) {
     const refreshedToken = await resolveBearerToken(true);
     if (refreshedToken && refreshedToken !== initialToken) {
-      return fetch(input, buildRequestInit(refreshedToken));
+      return fetchWithBriefRetry(refreshedToken);
     }
   }
 

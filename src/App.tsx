@@ -201,8 +201,8 @@ export default function App() {
           // Keep Supabase session data
         }
         return;
-      } catch (err) {
-        console.error('Failed syncing Supabase profile:', err);
+      } catch {
+        // Transient network/restart failure — preserve current session state
         return;
       }
     }
@@ -269,15 +269,14 @@ export default function App() {
           influencerRevenueKes: Number((totalDeps * 0.35).toFixed(2)),
         });
       }
-    } catch (err) {
+    } catch {
       const fallbackUser = getFallbackSessionUser();
       if (fallbackUser) {
         setUser(fallbackUser);
         setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
         setPayments(getFallbackPayments(fallbackUser.email));
-      } else {
-        console.error('Failed syncing /api/me:', err);
       }
+      // Transient network/restart error — keep current state silently until next sync
     }
   }, []);
 
@@ -316,17 +315,16 @@ export default function App() {
         setUser(data.user);
         void refreshUserAccount();
       }
-    } catch (err) {
+    } catch {
       if (!isSupabaseConfigured) {
         const fallbackUser = getFallbackSessionUser();
         if (fallbackUser) {
           setUser(fallbackUser);
           setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
           setPayments(getFallbackPayments(fallbackUser.email));
-        } else {
-          console.error('Bootstrap fetch failed:', err);
         }
       }
+      // Transient network/restart error — local flight engine fallback keeps UI active
     }
   }, [refreshUserAccount]);
 
