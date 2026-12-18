@@ -86,6 +86,9 @@ interface AdminOverviewData {
     hasSupabaseServiceKey: boolean;
     serviceKeyPrefixedWithVite?: boolean;
     hasPostgresUrl: boolean;
+    postgresConnected?: boolean;
+    supabaseAuthConnected?: boolean;
+    architectureMode?: string;
     mpesaConfigured: boolean;
     mpesaEnv: 'PRODUCTION' | 'SANDBOX';
   };
@@ -899,66 +902,131 @@ export default function AdminControlCenter({
             </div>
           </div>
 
-          {data.dataWarning && (
-            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 space-y-3">
-              <div className="flex items-start gap-3">
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <div className="font-semibold text-white">Database Sync Configuration Notice</div>
-                  <p className="leading-relaxed text-amber-200/90">{data.dataWarning}</p>
-                </div>
-              </div>
-
-              {data.configStatus && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 pt-1">
-                  {[
-                    { label: 'SUPABASE_URL', ok: data.configStatus.hasSupabaseUrl },
-                    { label: 'SUPABASE_ANON_KEY', ok: data.configStatus.hasSupabaseAnonKey },
-                    { label: 'SERVICE_ROLE_KEY', ok: data.configStatus.hasSupabaseServiceKey },
-                    { label: 'POSTGRES / DB URL', ok: data.configStatus.hasPostgresUrl },
-                    {
-                      label: `M-PESA (${data.configStatus.mpesaEnv})`,
-                      ok: data.configStatus.mpesaConfigured,
-                    },
-                  ].map((item) => (
-                    <div
-                      key={item.label}
-                      className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-[11px] font-mono ${
-                        item.ok
-                          ? 'bg-[#28A909]/15 border-[#28A909]/35 text-[#28A909]'
-                          : 'bg-red-500/10 border-red-500/30 text-red-300'
+          {data.configStatus && (
+            <div
+              className={`p-4 rounded-xl border text-xs space-y-3 ${
+                data.dataWarning
+                  ? 'bg-amber-500/10 border-amber-500/35 text-amber-100'
+                  : 'bg-[#141720] border-[#28A909]/30 text-[#C5CAD3]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2.5">
+                  {data.dataWarning ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-[#28A909] shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-white">
+                      {data.dataWarning
+                        ? 'Database Sync Configuration Notice'
+                        : 'Cloud Auth & Database Connected'}
+                    </div>
+                    <p
+                      className={`leading-relaxed ${
+                        data.dataWarning ? 'text-amber-200/90' : 'text-[#9299A6]'
                       }`}
                     >
-                      {item.ok ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      ) : (
-                        <XCircle className="w-3.5 h-3.5 shrink-0" />
-                      )}
-                      <span className="truncate">{item.label}</span>
-                    </div>
-                  ))}
+                      {data.dataWarning ||
+                        (data.configStatus.architectureMode === 'SUPABASE_AUTH_NEON_DB'
+                          ? 'Supabase Authentication + Neon PostgreSQL primary database are synced and active.'
+                          : data.configStatus.architectureMode === 'POSTGRES_ONLY'
+                            ? 'Neon PostgreSQL primary database is connected and syncing all accounts and deposits.'
+                            : 'Supabase cloud backend is connected and syncing all accounts and deposits.')}
+                    </p>
+                  </div>
                 </div>
-              )}
+                {data.configStatus.architectureMode && (
+                  <span className="px-2.5 py-1 rounded-md bg-white/5 border border-white/10 font-mono text-[10px] text-[#C5CAD3]">
+                    {data.configStatus.architectureMode === 'SUPABASE_AUTH_NEON_DB'
+                      ? 'SUPABASE AUTH + NEON DB'
+                      : data.configStatus.architectureMode === 'POSTGRES_ONLY'
+                        ? 'NEON POSTGRESQL'
+                        : data.configStatus.architectureMode === 'SUPABASE_ONLY'
+                          ? 'SUPABASE CLOUD'
+                          : 'MEMORY MODE'}
+                  </span>
+                )}
+              </div>
 
-              {data.dataSource === 'serverlessMemory' && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                {[
+                  { label: 'SUPABASE_URL', ok: data.configStatus.hasSupabaseUrl },
+                  { label: 'SUPABASE_ANON_KEY', ok: data.configStatus.hasSupabaseAnonKey },
+                  {
+                    label: data.configStatus.serviceKeyPrefixedWithVite
+                      ? 'SERVICE_KEY (REMOVE VITE_)'
+                      : 'SERVICE_ROLE_KEY',
+                    ok:
+                      data.configStatus.hasSupabaseServiceKey &&
+                      !data.configStatus.serviceKeyPrefixedWithVite,
+                  },
+                  {
+                    label: data.configStatus.postgresConnected
+                      ? 'NEON POSTGRES (LIVE)'
+                      : 'NEON / DATABASE_URL',
+                    ok: data.configStatus.hasPostgresUrl
+                      ? data.configStatus.postgresConnected !== false
+                      : false,
+                  },
+                  {
+                    label: `M-PESA (${data.configStatus.mpesaEnv})`,
+                    ok: data.configStatus.mpesaConfigured,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-[11px] font-mono ${
+                      item.ok
+                        ? 'bg-[#28A909]/15 border-[#28A909]/35 text-[#28A909]'
+                        : 'bg-red-500/10 border-red-500/30 text-red-300'
+                    }`}
+                  >
+                    {item.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{item.label}</span>
+                  </div>
+                ))}
+              </div>
+
+              {data.dataWarning && (
                 <div className="rounded-lg bg-black/30 border border-white/10 p-3 space-y-1.5 text-[11px] text-[#C5CAD3]">
-                  <div className="font-semibold text-white">Quick Fix (takes 1 minute in Vercel):</div>
-                  <div>
-                    1. Open <span className="text-white font-medium">Vercel → Project Settings → Environment Variables</span> (or connect Supabase / Neon under <span className="text-white font-medium">Vercel → Storage</span>).
+                  <div className="font-semibold text-white">
+                    Setup Checklist (Supabase Auth + Neon PostgreSQL on Vercel):
                   </div>
                   <div>
-                    2. Add <span className="font-mono text-amber-200">SUPABASE_URL</span>,{' '}
+                    1. In <span className="text-white font-medium">Vercel → Settings → Environment Variables</span>, set{' '}
+                    <span className="font-mono text-amber-200">SUPABASE_URL</span>,{' '}
                     <span className="font-mono text-amber-200">VITE_SUPABASE_URL</span>,{' '}
                     <span className="font-mono text-amber-200">SUPABASE_ANON_KEY</span>,{' '}
-                    <span className="font-mono text-amber-200">VITE_SUPABASE_ANON_KEY</span>, and{' '}
-                    <span className="font-mono text-amber-200">SUPABASE_SERVICE_ROLE_KEY</span> (from Supabase → Settings → API) — or add{' '}
-                    <span className="font-mono text-amber-200">DATABASE_URL</span> / <span className="font-mono text-amber-200">POSTGRES_URL</span> for automatic PostgreSQL sync.
+                    <span className="font-mono text-amber-200">VITE_SUPABASE_ANON_KEY</span>, and server-only{' '}
+                    <span className="font-mono text-amber-200">SUPABASE_SERVICE_ROLE_KEY</span> (never prefix secrets with <span className="font-mono text-red-300">VITE_</span>).
                   </div>
                   <div>
-                    3. Open <span className="text-white font-medium">Vercel → Deployments → Redeploy</span> so the new environment variables take effect, then run <span className="font-mono text-amber-200">supabase/schema.sql</span> once in Supabase SQL Editor.
+                    2. Copy your pooled connection string from <span className="text-white font-medium">Neon Dashboard → Connect</span> and add it in Vercel as{' '}
+                    <span className="font-mono text-amber-200">DATABASE_URL</span> (server-side only). Tables are auto-created on first request, or run{' '}
+                    <span className="font-mono text-amber-200">neon/schema.sql</span> once in Neon SQL Editor.
+                  </div>
+                  <div>
+                    3. Open <span className="text-white font-medium">Vercel → Deployments → Redeploy</span>, then click{' '}
+                    <span className="text-white font-medium">Sync Now</span> above to turn every indicator green.
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {data.dataWarning && !data.configStatus && (
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 flex items-start gap-3">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-white">Database Sync Configuration Notice</div>
+                <p className="leading-relaxed text-amber-200/90">{data.dataWarning}</p>
+              </div>
             </div>
           )}
 

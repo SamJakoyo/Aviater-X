@@ -135,9 +135,21 @@ const hasSqlHostConfig = Boolean(
     cleanEnvValue(process.env['SQL_DB_NAME']),
 );
 const isPostgresEnabled = Boolean(POSTGRES_CONN_URL || hasSqlHostConfig);
+// When Neon / PostgreSQL is configured, use it as the PRIMARY application database
+// while Supabase handles Authentication (user sign-up, sign-in, JWT verification).
+const usePostgresPrimary = isPostgresEnabled;
+const ARCHITECTURE_MODE: 'SUPABASE_AUTH_NEON_DB' | 'POSTGRES_ONLY' | 'SUPABASE_ONLY' | 'MEMORY_ONLY' =
+  isSupabaseEnabled && isPostgresEnabled
+    ? 'SUPABASE_AUTH_NEON_DB'
+    : isPostgresEnabled
+      ? 'POSTGRES_ONLY'
+      : isSupabaseEnabled
+        ? 'SUPABASE_ONLY'
+        : 'MEMORY_ONLY';
 
 let pgPoolInstance: Pool | null = null;
 let pgSchemaReadyPromise: Promise<boolean> | null = null;
+let lastPgErrorMessage: string | null = null;
 
 function getPgPool(): Pool | null {
   if (!isPostgresEnabled) return null;
@@ -189,6 +201,10 @@ async function ensurePgTables(): Promise<Pool | null> {
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          CREATE INDEX IF NOT EXISTS idx_avx_users_email_lower ON avx_users (LOWER(email));
+          CREATE INDEX IF NOT EXISTS idx_avx_users_ref_code ON avx_users (UPPER(referral_code));
+          CREATE INDEX IF NOT EXISTS idx_avx_users_referred_by ON avx_users (UPPER(referred_by_code));
+
           CREATE TABLE IF NOT EXISTS avx_mpesa_deposits (
             id BIGSERIAL PRIMARY KEY,
             user_uid TEXT NOT NULL,
@@ -202,6 +218,9 @@ async function ensurePgTables(): Promise<Pool | null> {
             result_desc TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          CREATE INDEX IF NOT EXISTS idx_avx_deposits_user_uid ON avx_mpesa_deposits (user_uid);
+          CREATE INDEX IF NOT EXISTS idx_avx_deposits_status ON avx_mpesa_deposits (status);
+
           CREATE TABLE IF NOT EXISTS avx_withdrawals (
             id BIGSERIAL PRIMARY KEY,
             user_uid TEXT NOT NULL,
@@ -215,9 +234,23 @@ async function ensurePgTables(): Promise<Pool | null> {
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          CREATE INDEX IF NOT EXISTS idx_avx_withdrawals_user_uid ON avx_withdrawals (user_uid);
+          CREATE INDEX IF NOT EXISTS idx_avx_withdrawals_status ON avx_withdrawals (status);
+
+          CREATE TABLE IF NOT EXISTS avx_audit_logs (
+            id BIGSERIAL PRIMARY KEY,
+            actor_email TEXT NOT NULL,
+            actor_role TEXT NOT NULL DEFAULT 'SUPER_ADMIN',
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
         `);
+        lastPgErrorMessage = null;
         return true;
-      } catch {
+      } catch (err: unknown) {
+        lastPgErrorMessage = err instanceof Error ? err.message.slice(0, 160) : 'Connection failed';
         pgSchemaReadyPromise = null;
         return false;
       }
@@ -235,6 +268,7 @@ async function pgUpsertUser(params: {
   referredByCode?: string | null;
   passwordSalt?: string | null;
   passwordHash?: string | null;
+  createdAt?: string | null;
 }): Promise<void> {
   const pool = await ensurePgTables();
   if (!pool || !params.uid || !params.email) return;
@@ -242,18 +276,31 @@ async function pgUpsertUser(params: {
   const suffix = params.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
   const referralCode = `AVX-${suffix}`;
   const cleanRef = (params.referredByCode || '').trim().toUpperCase();
-  const referredByCode =
+  let referredByCode: string | null =
     /^[A-Z0-9-]{4,24}$/.test(cleanRef) && cleanRef !== referralCode ? cleanRef : null;
+  if (referredByCode) {
+    // Verify referral code belongs to a different existing user when present
+    const inv = await pool
+      .query('SELECT uid, referral_code FROM avx_users WHERE UPPER(referral_code) = $1 LIMIT 1', [referredByCode])
+      .catch(() => null);
+    if (inv?.rows?.[0]) {
+      if (String(inv.rows[0].uid) === params.uid) {
+        referredByCode = null;
+      } else {
+        referredByCode = String(inv.rows[0].referral_code).toUpperCase();
+      }
+    }
+  }
   const role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER';
   const displayName = (params.displayName || '').trim() || email.split('@')[0] || 'Pilot';
   try {
     await pool.query(
-      `INSERT INTO avx_users (uid, email, display_name, phone, role, referral_code, referred_by_code, password_salt, password_hash)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `INSERT INTO avx_users (uid, email, display_name, phone, role, referral_code, referred_by_code, password_salt, password_hash, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, NOW()))
        ON CONFLICT (email) DO UPDATE SET
          display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), avx_users.display_name),
          phone = COALESCE(EXCLUDED.phone, avx_users.phone),
-         role = CASE WHEN LOWER(avx_users.email) = $10 THEN 'SUPER_ADMIN' ELSE avx_users.role END,
+         role = CASE WHEN LOWER(avx_users.email) = $11 THEN 'SUPER_ADMIN' ELSE avx_users.role END,
          referred_by_code = COALESCE(avx_users.referred_by_code, EXCLUDED.referred_by_code),
          password_salt = COALESCE(EXCLUDED.password_salt, avx_users.password_salt),
          password_hash = COALESCE(EXCLUDED.password_hash, avx_users.password_hash),
@@ -268,12 +315,32 @@ async function pgUpsertUser(params: {
         referredByCode,
         params.passwordSalt || null,
         params.passwordHash || null,
+        params.createdAt || null,
         OWNER_ADMIN_EMAIL,
       ],
     );
   } catch {
     // Non-fatal
   }
+}
+
+async function pgResolveCanonicalUid(
+  pool: Pool,
+  identity: { uid: string; email: string; name?: string | null; phone?: string | null },
+): Promise<string> {
+  await pgUpsertUser({
+    uid: identity.uid,
+    email: identity.email,
+    displayName: identity.name,
+    phone: identity.phone,
+  });
+  const res = await pool
+    .query('SELECT uid FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+      identity.uid,
+      identity.email.trim().toLowerCase(),
+    ])
+    .catch(() => null);
+  return res?.rows?.[0]?.uid ? String(res.rows[0].uid) : identity.uid;
 }
 
 function createSupabaseAdminClient(): SupabaseClient | null {
@@ -878,8 +945,11 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'aviator-x',
     runtime: 'vercel-serverless',
+    architectureMode: ARCHITECTURE_MODE,
     supabaseConfigured: isSupabaseEnabled,
+    supabaseAuthConfigured: isSupabaseEnabled,
     postgresConfigured: isPostgresEnabled,
+    neonPostgresConfigured: isPostgresEnabled,
     mpesaConfigured: daraja.hasCreds,
     mpesaEnv: daraja.isProd ? 'PRODUCTION' : 'SANDBOX',
     timestamp: new Date().toISOString(),
@@ -904,7 +974,36 @@ app.get('/api/bootstrap', async (req, res) => {
       if (savedRec.phone) userProfile.phone = savedRec.phone;
     }
 
-    if (isSupabaseEnabled) {
+    if (usePostgresPrimary) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+        const pRes = await pool
+          .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+            identity.uid,
+            identity.email.toLowerCase(),
+          ])
+          .catch(() => null);
+        const row = pRes?.rows?.[0];
+        if (row && userProfile) {
+          walletAuthoritative = true;
+          userProfile = {
+            ...userProfile,
+            uid: String(row.uid),
+            displayName: String(row.display_name || userProfile.displayName),
+            phone: (row.phone as string | null) ?? userProfile.phone,
+            role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+            status: String(row.status || 'ACTIVE'),
+            kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+            referralCode: String(row.referral_code || userProfile.referralCode),
+            referredByCode: (row.referred_by_code as string | null) ?? null,
+            demoBalance: Number(row.demo_balance ?? 10000),
+            sandboxCashBalance: Number(row.real_balance ?? 0),
+            createdAt: new Date(row.created_at).toISOString(),
+          };
+        }
+      }
+    } else if (isSupabaseEnabled) {
       const sb = createSupabaseAdminClient() || createSupabaseForRequest(identity.accessToken);
       if (sb) {
         const { data } = await sb.from('profiles').select('*').eq('id', identity.uid).maybeSingle();
@@ -931,31 +1030,6 @@ app.get('/api/bootstrap', async (req, res) => {
             expiredPromoBalance: Number(data.expired_promo_balance ?? 0),
             preferences: {},
             createdAt: String(data.created_at || new Date().toISOString()),
-          };
-        }
-      }
-    } else if (isPostgresEnabled) {
-      const pool = await ensurePgTables();
-      if (pool) {
-        const pRes = await pool
-          .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [identity.email.toLowerCase()])
-          .catch(() => null);
-        const row = pRes?.rows?.[0];
-        if (row && userProfile) {
-          walletAuthoritative = true;
-          userProfile = {
-            ...userProfile,
-            uid: String(row.uid),
-            displayName: String(row.display_name || userProfile.displayName),
-            phone: (row.phone as string | null) ?? userProfile.phone,
-            role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
-            status: String(row.status || 'ACTIVE'),
-            kycStatus: String(row.kyc_status || 'UNVERIFIED'),
-            referralCode: String(row.referral_code || userProfile.referralCode),
-            referredByCode: (row.referred_by_code as string | null) ?? null,
-            demoBalance: Number(row.demo_balance ?? 10000),
-            sandboxCashBalance: Number(row.real_balance ?? 0),
-            createdAt: new Date(row.created_at).toISOString(),
           };
         }
       }
@@ -1086,25 +1160,36 @@ app.post('/api/auth/register', async (req, res) => {
           password,
         });
         if (!loginErr && loginData.user && loginData.session) {
-          await ensureSupabaseProfileExists(sb, {
-            uid: loginData.user.id,
-            email,
-            displayName: displayName || undefined,
-            phone,
-            referredByCode: validReferralCode,
-          });
-          if (validReferralCode) {
-            const { data: inviter } = await sb
-              .from('profiles')
-              .select('id, referral_code')
-              .ilike('referral_code', validReferralCode)
-              .maybeSingle();
-            if (inviter && String(inviter.id) !== loginData.user.id) {
-              await sb
+          if (usePostgresPrimary) {
+            await pgUpsertUser({
+              uid: loginData.user.id,
+              email,
+              displayName: displayName || undefined,
+              phone,
+              referredByCode: validReferralCode,
+              createdAt: loginData.user.created_at || undefined,
+            });
+          } else {
+            await ensureSupabaseProfileExists(sb, {
+              uid: loginData.user.id,
+              email,
+              displayName: displayName || undefined,
+              phone,
+              referredByCode: validReferralCode,
+            });
+            if (validReferralCode) {
+              const { data: inviter } = await sb
                 .from('profiles')
-                .update({ referred_by_code: String(inviter.referral_code).toUpperCase() })
-                .eq('id', loginData.user.id)
-                .is('referred_by_code', null);
+                .select('id, referral_code')
+                .ilike('referral_code', validReferralCode)
+                .maybeSingle();
+              if (inviter && String(inviter.id) !== loginData.user.id) {
+                await sb
+                  .from('profiles')
+                  .update({ referred_by_code: String(inviter.referral_code).toUpperCase() })
+                  .eq('id', loginData.user.id)
+                  .is('referred_by_code', null);
+              }
             }
           }
           const user = buildDefaultUserProfile({
@@ -1113,6 +1198,27 @@ app.post('/api/auth/register', async (req, res) => {
             name: displayName || undefined,
             source: 'supabase',
           });
+          if (usePostgresPrimary) {
+            const pool = await ensurePgTables();
+            if (pool) {
+              const pgRow = await pool
+                .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+                  loginData.user.id,
+                  email,
+                ])
+                .catch(() => null);
+              const row = pgRow?.rows?.[0];
+              if (row) {
+                user.uid = String(row.uid);
+                user.displayName = String(row.display_name || user.displayName);
+                user.phone = (row.phone as string | null) ?? phone;
+                user.referralCode = String(row.referral_code || user.referralCode);
+                user.referredByCode = (row.referred_by_code as string | null) ?? null;
+                user.demoBalance = Number(row.demo_balance ?? 10000);
+                user.sandboxCashBalance = Number(row.real_balance ?? 0);
+              }
+            }
+          }
           const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
           setSessionCookie(res, sessionTok);
           res.status(201).json({ token: loginData.session.access_token, user });
@@ -1142,6 +1248,16 @@ app.post('/api/auth/register', async (req, res) => {
       if (!data.user) {
         res.status(400).json({ error: 'Unable to create account.' });
         return;
+      }
+      if (usePostgresPrimary) {
+        await pgUpsertUser({
+          uid: data.user.id,
+          email,
+          displayName: displayName || undefined,
+          phone,
+          referredByCode: validReferralCode,
+          createdAt: data.user.created_at || undefined,
+        });
       }
       if (!data.session) {
         res.status(400).json({
@@ -1341,39 +1457,81 @@ app.post('/api/auth/login', async (req, res) => {
         res.status(401).json({ error: error?.message || 'Invalid email or password.' });
         return;
       }
-      const sbAdmin = createSupabaseAdminClient();
-      if (sbAdmin) {
-        const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
-        await ensureSupabaseProfileExists(sbAdmin, {
-          uid: data.user.id,
-          email,
-          displayName: typeof meta.display_name === 'string' ? meta.display_name : undefined,
-          phone: typeof meta.phone === 'string' ? meta.phone : null,
-          referredByCode: typeof meta.referred_by_code === 'string' ? meta.referred_by_code : null,
-        });
-      }
+      const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+      const metaName =
+        (typeof meta.display_name === 'string' && meta.display_name) ||
+        (typeof meta.full_name === 'string' && meta.full_name) ||
+        undefined;
+      const metaPhone = typeof meta.phone === 'string' ? meta.phone : null;
+      const metaRef = typeof meta.referred_by_code === 'string' ? meta.referred_by_code : null;
+
       const user = buildDefaultUserProfile({
         uid: data.user.id,
         email,
+        name: metaName,
         source: 'supabase',
       });
-      const profReader = sbAdmin || createSupabaseForRequest(data.session.access_token);
-      if (profReader) {
-        const { data: prof } = await profReader
-          .from('profiles')
-          .select('*')
-          .eq('id', data.user.id)
-          .maybeSingle();
-        if (prof) {
-          user.displayName = String(prof.display_name || user.displayName);
-          user.phone = (prof.phone as string | null) ?? user.phone;
-          user.role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(prof.role || user.role);
-          user.status = String(prof.status || 'ACTIVE');
-          user.kycStatus = String(prof.kyc_status || 'UNVERIFIED');
-          user.referralCode = String(prof.referral_code || user.referralCode);
-          user.referredByCode = (prof.referred_by_code as string | null) ?? null;
-          user.demoBalance = Number(prof.demo_balance ?? user.demoBalance);
-          user.sandboxCashBalance = Number(prof.real_balance ?? user.sandboxCashBalance);
+
+      if (usePostgresPrimary) {
+        await pgUpsertUser({
+          uid: data.user.id,
+          email,
+          displayName: metaName,
+          phone: metaPhone,
+          referredByCode: metaRef,
+          createdAt: data.user.created_at || undefined,
+        });
+        const pool = await ensurePgTables();
+        if (pool) {
+          const pRes = await pool
+            .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+              data.user.id,
+              email,
+            ])
+            .catch(() => null);
+          const row = pRes?.rows?.[0];
+          if (row) {
+            user.uid = String(row.uid);
+            user.displayName = String(row.display_name || user.displayName);
+            user.phone = (row.phone as string | null) ?? user.phone;
+            user.role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || user.role);
+            user.status = String(row.status || 'ACTIVE');
+            user.kycStatus = String(row.kyc_status || 'UNVERIFIED');
+            user.referralCode = String(row.referral_code || user.referralCode);
+            user.referredByCode = (row.referred_by_code as string | null) ?? null;
+            user.demoBalance = Number(row.demo_balance ?? user.demoBalance);
+            user.sandboxCashBalance = Number(row.real_balance ?? user.sandboxCashBalance);
+          }
+        }
+      } else {
+        const sbAdmin = createSupabaseAdminClient();
+        if (sbAdmin) {
+          await ensureSupabaseProfileExists(sbAdmin, {
+            uid: data.user.id,
+            email,
+            displayName: metaName,
+            phone: metaPhone,
+            referredByCode: metaRef,
+          });
+        }
+        const profReader = sbAdmin || createSupabaseForRequest(data.session.access_token);
+        if (profReader) {
+          const { data: prof } = await profReader
+            .from('profiles')
+            .select('*')
+            .eq('id', data.user.id)
+            .maybeSingle();
+          if (prof) {
+            user.displayName = String(prof.display_name || user.displayName);
+            user.phone = (prof.phone as string | null) ?? user.phone;
+            user.role = email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(prof.role || user.role);
+            user.status = String(prof.status || 'ACTIVE');
+            user.kycStatus = String(prof.kyc_status || 'UNVERIFIED');
+            user.referralCode = String(prof.referral_code || user.referralCode);
+            user.referredByCode = (prof.referred_by_code as string | null) ?? null;
+            user.demoBalance = Number(prof.demo_balance ?? user.demoBalance);
+            user.sandboxCashBalance = Number(prof.real_balance ?? user.sandboxCashBalance);
+          }
         }
       }
       const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
@@ -1581,7 +1739,106 @@ app.get('/api/me', async (req, res) => {
     revenueEarnedKes: number;
   }[] = [];
 
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const pRes = await pool
+        .query('SELECT * FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1', [
+          identity.uid,
+          identity.email.toLowerCase(),
+        ])
+        .catch(() => null);
+      const row = pRes?.rows?.[0];
+      if (row) {
+        userProfile = {
+          ...userProfile,
+          uid: String(row.uid),
+          displayName: String(row.display_name || userProfile.displayName),
+          phone: (row.phone as string | null) ?? userProfile.phone,
+          role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+          status: String(row.status || 'ACTIVE'),
+          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+          referralCode: String(row.referral_code || userProfile.referralCode),
+          referredByCode: (row.referred_by_code as string | null) ?? null,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          createdAt: new Date(row.created_at).toISOString(),
+        };
+      }
+      const [depRes, wdRes, refUsersRes] = await Promise.all([
+        pool
+          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
+            userProfile.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
+            userProfile.uid,
+          ])
+          .catch(() => ({ rows: [] })),
+        pool
+          .query(
+            `SELECT u.uid, u.email, u.display_name, u.created_at,
+                    COALESCE((SELECT SUM(d.amount_kes) FROM avx_mpesa_deposits d WHERE d.user_uid = u.uid AND d.status = 'COMPLETED'), 0) AS total_deposited
+             FROM avx_users u
+             WHERE UPPER(u.referred_by_code) = $1 AND u.uid <> $2
+             ORDER BY u.created_at DESC
+             LIMIT 200`,
+            [userProfile.referralCode.toUpperCase(), userProfile.uid],
+          )
+          .catch(() => ({ rows: [] })),
+      ]);
+
+      payments = depRes.rows.map((p) => ({
+        id: Number(p.id),
+        idempotencyKey: String(p.idempotency_key),
+        provider: 'MPESA',
+        environment: getServerlessDarajaConfig().isProd ? 'PRODUCTION' : 'SANDBOX',
+        phone: String(p.phone),
+        amountKes: Number(p.amount_kes),
+        currency: 'KES',
+        checkoutRequestId: String(p.checkout_request_id),
+        merchantRequestId: String(p.merchant_request_id || ''),
+        mpesaReceipt: p.mpesa_receipt ? String(p.mpesa_receipt) : null,
+        resultCode: p.status === 'COMPLETED' ? 0 : null,
+        resultDesc: p.result_desc ? String(p.result_desc) : null,
+        status: String(p.status || 'PENDING'),
+        accountCreditType: 'SANDBOX_CASH',
+        createdAt: new Date(p.created_at).toISOString(),
+      }));
+
+      withdrawals = wdRes.rows.map((w) => ({
+        id: Number(w.id),
+        referenceCode: String(w.reference_code),
+        phone: String(w.phone),
+        grossAmountKes: Number(w.gross_amount_kes),
+        processingWindow: String(w.processing_window || '3-5 hours'),
+        status: String(w.status || 'PROCESSING'),
+        createdAt: new Date(w.created_at).toISOString(),
+      }));
+
+      referralsList = refUsersRes.rows.map((r) => {
+        const totalDepositedKes = Number(Number(r.total_deposited || 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const revenueEarnedKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        return {
+          id: stableNumericId(String(r.uid)),
+          status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+          fraudRiskScore: 0,
+          rewardAmountKes: revenueEarnedKes,
+          createdAt: new Date(r.created_at).toISOString(),
+          referredEmail: String(r.email || ''),
+          referredName: String(r.display_name || 'Pilot'),
+          hasDeposited,
+          totalDepositedKes,
+          revenueEarnedKes,
+        };
+      });
+    }
+  } else if (isSupabaseEnabled) {
     const sb = createSupabaseForRequest(identity.accessToken);
     if (sb) {
       const [profRes, depRes, wdRes] = await Promise.all([
@@ -1721,102 +1978,6 @@ app.get('/api/me', async (req, res) => {
         }
       }
     }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
-      const pRes = await pool
-        .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [identity.email.toLowerCase()])
-        .catch(() => null);
-      const row = pRes?.rows?.[0];
-      if (row) {
-        userProfile = {
-          ...userProfile,
-          uid: String(row.uid),
-          displayName: String(row.display_name || userProfile.displayName),
-          phone: (row.phone as string | null) ?? userProfile.phone,
-          role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
-          status: String(row.status || 'ACTIVE'),
-          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
-          referralCode: String(row.referral_code || userProfile.referralCode),
-          referredByCode: (row.referred_by_code as string | null) ?? null,
-          demoBalance: Number(row.demo_balance ?? 10000),
-          sandboxCashBalance: Number(row.real_balance ?? 0),
-          createdAt: new Date(row.created_at).toISOString(),
-        };
-      }
-      const [depRes, wdRes, refUsersRes] = await Promise.all([
-        pool
-          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30', [
-            userProfile.uid,
-          ])
-          .catch(() => ({ rows: [] })),
-        pool
-          .query('SELECT * FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 20', [
-            userProfile.uid,
-          ])
-          .catch(() => ({ rows: [] })),
-        pool
-          .query(
-            `SELECT u.uid, u.email, u.display_name, u.created_at,
-                    COALESCE((SELECT SUM(d.amount_kes) FROM avx_mpesa_deposits d WHERE d.user_uid = u.uid AND d.status = 'COMPLETED'), 0) AS total_deposited
-             FROM avx_users u
-             WHERE UPPER(u.referred_by_code) = $1 AND u.uid <> $2
-             ORDER BY u.created_at DESC
-             LIMIT 200`,
-            [userProfile.referralCode.toUpperCase(), userProfile.uid],
-          )
-          .catch(() => ({ rows: [] })),
-      ]);
-
-      payments = depRes.rows.map((p) => ({
-        id: Number(p.id),
-        idempotencyKey: String(p.idempotency_key),
-        provider: 'MPESA',
-        environment: getServerlessDarajaConfig().isProd ? 'PRODUCTION' : 'SANDBOX',
-        phone: String(p.phone),
-        amountKes: Number(p.amount_kes),
-        currency: 'KES',
-        checkoutRequestId: String(p.checkout_request_id),
-        merchantRequestId: String(p.merchant_request_id || ''),
-        mpesaReceipt: p.mpesa_receipt ? String(p.mpesa_receipt) : null,
-        resultCode: p.status === 'COMPLETED' ? 0 : null,
-        resultDesc: p.result_desc ? String(p.result_desc) : null,
-        status: String(p.status || 'PENDING'),
-        accountCreditType: 'SANDBOX_CASH',
-        createdAt: new Date(p.created_at).toISOString(),
-      }));
-
-      withdrawals = wdRes.rows.map((w) => ({
-        id: Number(w.id),
-        referenceCode: String(w.reference_code),
-        phone: String(w.phone),
-        grossAmountKes: Number(w.gross_amount_kes),
-        processingWindow: String(w.processing_window || '3-5 hours'),
-        status: String(w.status || 'PROCESSING'),
-        createdAt: new Date(w.created_at).toISOString(),
-      }));
-
-      referralsList = refUsersRes.rows.map((r) => {
-        const totalDepositedKes = Number(Number(r.total_deposited || 0).toFixed(2));
-        const hasDeposited = totalDepositedKes > 0;
-        const revenueEarnedKes = hasDeposited
-          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
-          : 0;
-        return {
-          id: stableNumericId(String(r.uid)),
-          status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
-          fraudRiskScore: 0,
-          rewardAmountKes: revenueEarnedKes,
-          createdAt: new Date(r.created_at).toISOString(),
-          referredEmail: String(r.email || ''),
-          referredName: String(r.display_name || 'Pilot'),
-          hasDeposited,
-          totalDepositedKes,
-          revenueEarnedKes,
-        };
-      });
-    }
   }
 
   const depositedClients = referralsList.filter((r) => r.hasDeposited);
@@ -1858,7 +2019,28 @@ app.post('/api/wallet/sync-round', async (req, res) => {
     return;
   }
 
-  if (isSupabaseEnabled) {
+  // Neon / PostgreSQL primary balance sync
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const updRes = await pool
+        .query(
+          accountType === 'DEMO'
+            ? `UPDATE avx_users SET demo_balance = GREATEST(0, ROUND((demo_balance + $1)::numeric, 2)), updated_at = NOW() WHERE uid = $2 OR LOWER(email) = $3 RETURNING demo_balance, real_balance`
+            : `UPDATE avx_users SET real_balance = GREATEST(0, ROUND((real_balance + $1)::numeric, 2)), updated_at = NOW() WHERE uid = $2 OR LOWER(email) = $3 RETURNING demo_balance, real_balance`,
+          [Number(delta.toFixed(2)), identity.uid, identity.email.toLowerCase()],
+        )
+        .catch(() => null);
+      if (updRes?.rows?.[0]) {
+        res.json({
+          demoBalance: Number(updRes.rows[0].demo_balance ?? 10000),
+          sandboxCashBalance: Number(updRes.rows[0].real_balance ?? 0),
+        });
+        return;
+      }
+    }
+  } else if (isSupabaseEnabled) {
     // Prefer service-role atomic read-modify-write so RLS never blocks authenticated balance sync
     if (SUPABASE_SERVICE_KEY) {
       const sbAdmin = createSupabaseForRequest();
@@ -1917,29 +2099,6 @@ app.post('/api/wallet/sync-round', async (req, res) => {
     }
   }
 
-  // PostgreSQL balance sync when Postgres is configured without Supabase
-  if (!isSupabaseEnabled && isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
-      const updRes = await pool
-        .query(
-          accountType === 'DEMO'
-            ? `UPDATE avx_users SET demo_balance = GREATEST(0, ROUND((demo_balance + $1)::numeric, 2)), updated_at = NOW() WHERE LOWER(email) = $2 RETURNING demo_balance, real_balance`
-            : `UPDATE avx_users SET real_balance = GREATEST(0, ROUND((real_balance + $1)::numeric, 2)), updated_at = NOW() WHERE LOWER(email) = $2 RETURNING demo_balance, real_balance`,
-          [Number(delta.toFixed(2)), identity.email.toLowerCase()],
-        )
-        .catch(() => null);
-      if (updRes?.rows?.[0]) {
-        res.json({
-          demoBalance: Number(updRes.rows[0].demo_balance ?? 10000),
-          sandboxCashBalance: Number(updRes.rows[0].real_balance ?? 0),
-        });
-        return;
-      }
-    }
-  }
-
   // Fallback for serverless cookie/memory accounts
   const memRec = serverlessAccounts.get(identity.email);
   const cookieRec = readAccountCookie(req);
@@ -1979,7 +2138,43 @@ app.post('/api/referrals/apply', async (req, res) => {
     return;
   }
 
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
+      const meRes = await pool.query(
+        'SELECT uid, referral_code, referred_by_code FROM avx_users WHERE uid = $1 OR LOWER(email) = $2 LIMIT 1',
+        [identity.uid, identity.email.toLowerCase()],
+      );
+      const me = meRes.rows[0];
+      if (!me) {
+        res.status(404).json({ error: 'Account profile not found.' });
+        return;
+      }
+      if (me.referred_by_code) {
+        res.status(400).json({ error: 'A referral code has already been linked to your account.' });
+        return;
+      }
+      if (String(me.referral_code || '').toUpperCase() === code) {
+        res.status(400).json({ error: 'Self-referral is not allowed.' });
+        return;
+      }
+      const invRes = await pool.query(
+        'SELECT uid, referral_code FROM avx_users WHERE UPPER(referral_code) = $1 LIMIT 1',
+        [code],
+      );
+      if (invRes.rows.length === 0) {
+        res.status(404).json({ error: 'Referral code not found.' });
+        return;
+      }
+      await pool.query(
+        'UPDATE avx_users SET referred_by_code = $1, updated_at = NOW() WHERE uid = $2',
+        [String(invRes.rows[0].referral_code).toUpperCase(), me.uid],
+      );
+      res.json({ ok: true, referralCode: code, message: 'Referral code linked successfully.' });
+      return;
+    }
+  } else if (isSupabaseEnabled) {
     const sbAdmin = SUPABASE_SERVICE_KEY ? createSupabaseForRequest() : null;
     if (sbAdmin) {
       const { data: me } = await sbAdmin
@@ -2034,44 +2229,6 @@ app.post('/api/referrals/apply', async (req, res) => {
         return;
       }
       res.json({ ok: true, referralCode: code, data, message: 'Referral code linked successfully.' });
-      return;
-    }
-  }
-
-  if (!isSupabaseEnabled && isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      await pgUpsertUser({ uid: identity.uid, email: identity.email, displayName: identity.name });
-      const meRes = await pool.query(
-        'SELECT uid, referral_code, referred_by_code FROM avx_users WHERE LOWER(email) = $1 LIMIT 1',
-        [identity.email.toLowerCase()],
-      );
-      const me = meRes.rows[0];
-      if (!me) {
-        res.status(404).json({ error: 'Account profile not found.' });
-        return;
-      }
-      if (me.referred_by_code) {
-        res.status(400).json({ error: 'A referral code has already been linked to your account.' });
-        return;
-      }
-      if (String(me.referral_code || '').toUpperCase() === code) {
-        res.status(400).json({ error: 'Self-referral is not allowed.' });
-        return;
-      }
-      const invRes = await pool.query(
-        'SELECT uid, referral_code FROM avx_users WHERE UPPER(referral_code) = $1 LIMIT 1',
-        [code],
-      );
-      if (invRes.rows.length === 0) {
-        res.status(404).json({ error: 'Referral code not found.' });
-        return;
-      }
-      await pool.query(
-        'UPDATE avx_users SET referred_by_code = $1, updated_at = NOW() WHERE uid = $2',
-        [String(invRes.rows[0].referral_code).toUpperCase(), me.uid],
-      );
-      res.json({ ok: true, referralCode: code, message: 'Referral code linked successfully.' });
       return;
     }
   }
@@ -2540,73 +2697,75 @@ async function creditSupabaseDepositIdempotent(params: {
     memDep.resultDesc = 'The service request is processed successfully.';
   }
 
-  if (!isSupabaseEnabled) {
-    if (isPostgresEnabled) {
-      const pool = await ensurePgTables();
-      if (pool) {
-        const exRes = await pool
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const exRes = await pool
+        .query(
+          'SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE checkout_request_id = $1 LIMIT 1',
+          [params.checkoutRequestId],
+        )
+        .catch(() => null);
+      const existing = exRes?.rows?.[0];
+      if (existing) {
+        if (existing.status === 'COMPLETED') {
+          return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
+        }
+        const upd = await pool
           .query(
-            'SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE checkout_request_id = $1 LIMIT 1',
-            [params.checkoutRequestId],
+            `UPDATE avx_mpesa_deposits SET status = 'COMPLETED', mpesa_receipt = $1, result_desc = 'The service request is processed successfully.' WHERE id = $2 AND status = 'PENDING' RETURNING id`,
+            [fallbackReceipt, existing.id],
           )
           .catch(() => null);
-        const existing = exRes?.rows?.[0];
-        if (existing) {
-          if (existing.status === 'COMPLETED') {
-            return { receipt: String(existing.mpesa_receipt || fallbackReceipt) };
-          }
-          const upd = await pool
+        if (upd && upd.rows.length > 0) {
+          const balRes = await pool
             .query(
-              `UPDATE avx_mpesa_deposits SET status = 'COMPLETED', mpesa_receipt = $1, result_desc = 'The service request is processed successfully.' WHERE id = $2 AND status = 'PENDING' RETURNING id`,
-              [fallbackReceipt, existing.id],
+              `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
+              [Number(existing.amount_kes), params.phone, existing.user_uid],
             )
             .catch(() => null);
-          if (upd && upd.rows.length > 0) {
-            const balRes = await pool
-              .query(
-                `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
-                [Number(existing.amount_kes), params.phone, existing.user_uid],
-              )
-              .catch(() => null);
-            return {
-              receipt: fallbackReceipt,
-              balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
-            };
-          }
-          return { receipt: fallbackReceipt };
+          return {
+            receipt: fallbackReceipt,
+            balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
+          };
         }
-        if (params.uid && params.amountKes > 0) {
-          const ins = await pool
+        return { receipt: fallbackReceipt };
+      }
+      if (params.uid && params.amountKes > 0) {
+        const ins = await pool
+          .query(
+            `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, mpesa_receipt, status, result_desc)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'COMPLETED', 'The service request is processed successfully.')
+             ON CONFLICT (checkout_request_id) DO NOTHING RETURNING id`,
+            [
+              params.uid,
+              params.idempotencyKey || `DEP-${params.checkoutRequestId}`,
+              params.phone,
+              params.amountKes,
+              params.checkoutRequestId,
+              `MR_${Date.now()}`,
+              fallbackReceipt,
+            ],
+          )
+          .catch(() => null);
+        if (ins && ins.rows.length > 0) {
+          const balRes = await pool
             .query(
-              `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, mpesa_receipt, status, result_desc)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, 'COMPLETED', 'The service request is processed successfully.')
-               ON CONFLICT (checkout_request_id) DO NOTHING RETURNING id`,
-              [
-                params.uid,
-                params.idempotencyKey || `DEP-${params.checkoutRequestId}`,
-                params.phone,
-                params.amountKes,
-                params.checkoutRequestId,
-                `MR_${Date.now()}`,
-                fallbackReceipt,
-              ],
+              `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
+              [params.amountKes, params.phone, params.uid],
             )
             .catch(() => null);
-          if (ins && ins.rows.length > 0) {
-            const balRes = await pool
-              .query(
-                `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), phone = COALESCE(NULLIF($2, ''), phone), updated_at = NOW() WHERE uid = $3 RETURNING real_balance`,
-                [params.amountKes, params.phone, params.uid],
-              )
-              .catch(() => null);
-            return {
-              receipt: fallbackReceipt,
-              balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
-            };
-          }
+          return {
+            receipt: fallbackReceipt,
+            balanceAfter: balRes?.rows?.[0] ? Number(balRes.rows[0].real_balance) : undefined,
+          };
         }
       }
     }
+    return { receipt: fallbackReceipt };
+  }
+
+  if (!isSupabaseEnabled) {
     return { receipt: fallbackReceipt };
   }
 
@@ -2808,8 +2967,26 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     createdAt: new Date().toISOString(),
   });
 
-  // Persist PENDING deposit in Supabase or PostgreSQL so Admin Panel sees every STK push immediately
-  if (isSupabaseEnabled) {
+  // Persist PENDING deposit in Neon PostgreSQL (primary) or Supabase DB so Admin Panel sees every STK push immediately
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const canonicalUid = await pgResolveCanonicalUid(pool, {
+        uid: identity.uid,
+        email: identity.email,
+        name: identity.name,
+        phone: normalizedPhone,
+      });
+      await pool
+        .query(
+          `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, status, result_desc)
+           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'STK Push sent to handset.')
+           ON CONFLICT (checkout_request_id) DO NOTHING`,
+          [canonicalUid, idempotencyKey, normalizedPhone, amountKes, checkoutRequestId, merchantRequestId],
+        )
+        .catch(() => undefined);
+    }
+  } else if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
       await ensureSupabaseProfileExists(sbAdmin, {
@@ -2845,24 +3022,6 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
           })
           .then(() => undefined, () => undefined);
       }
-    }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      await pgUpsertUser({
-        uid: identity.uid,
-        email: identity.email,
-        displayName: identity.name,
-        phone: normalizedPhone,
-      });
-      await pool
-        .query(
-          `INSERT INTO avx_mpesa_deposits (user_uid, idempotency_key, phone, amount_kes, checkout_request_id, merchant_request_id, status, result_desc)
-           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', 'STK Push sent to handset.')
-           ON CONFLICT (checkout_request_id) DO NOTHING`,
-          [identity.uid, idempotencyKey, normalizedPhone, amountKes, checkoutRequestId, merchantRequestId],
-        )
-        .catch(() => undefined);
     }
   }
 
@@ -2912,17 +3071,18 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
     return;
   }
 
-  // 1. Check Supabase deposit row first
-  if (isSupabaseEnabled) {
-    const sb = createSupabaseForRequest(identity.accessToken);
-    if (sb) {
-      const { data: row } = await sb
-        .from('mpesa_deposits')
-        .select('*')
-        .eq('checkout_request_id', checkoutRequestId)
-        .eq('user_id', identity.uid)
-        .maybeSingle();
-
+  // 1. Check Neon PostgreSQL deposit row first (primary), then Supabase DB fallback
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const canonicalUid = await pgResolveCanonicalUid(pool, identity);
+      const pgRes = await pool
+        .query(
+          'SELECT * FROM avx_mpesa_deposits WHERE checkout_request_id = $1 AND user_uid IN ($2, $3) LIMIT 1',
+          [checkoutRequestId, canonicalUid, identity.uid],
+        )
+        .catch(() => null);
+      const row = pgRes?.rows?.[0];
       if (row && row.status !== 'PENDING') {
         res.json({
           status: row.status,
@@ -2939,16 +3099,16 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
         return;
       }
     }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      const pgRes = await pool
-        .query(
-          'SELECT * FROM avx_mpesa_deposits WHERE checkout_request_id = $1 AND user_uid = $2 LIMIT 1',
-          [checkoutRequestId, identity.uid],
-        )
-        .catch(() => null);
-      const row = pgRes?.rows?.[0];
+  } else if (isSupabaseEnabled) {
+    const sb = createSupabaseForRequest(identity.accessToken);
+    if (sb) {
+      const { data: row } = await sb
+        .from('mpesa_deposits')
+        .select('*')
+        .eq('checkout_request_id', checkoutRequestId)
+        .eq('user_id', identity.uid)
+        .maybeSingle();
+
       if (row && row.status !== 'PENDING') {
         res.json({
           status: row.status,
@@ -2997,7 +3157,17 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
   }
 
   if (queryRes && queryRes.status === 'FAILED') {
-    if (isSupabaseEnabled) {
+    if (usePostgresPrimary) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        await pool
+          .query(
+            `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+            [queryRes.resultDesc || 'Cancelled or failed.', checkoutRequestId],
+          )
+          .catch(() => undefined);
+      }
+    } else if (isSupabaseEnabled) {
       const sbAdmin = createSupabaseAdminClient();
       if (sbAdmin) {
         await sbAdmin
@@ -3015,16 +3185,6 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
             })
             .then(() => undefined, () => undefined);
         }
-      }
-    } else if (isPostgresEnabled) {
-      const pool = await ensurePgTables();
-      if (pool) {
-        await pool
-          .query(
-            `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
-            [queryRes.resultDesc || 'Cancelled or failed.', checkoutRequestId],
-          )
-          .catch(() => undefined);
       }
     }
     res.json({
@@ -3082,7 +3242,17 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
           memDep.status = 'FAILED';
           memDep.resultDesc = resultDesc || 'Request cancelled by user.';
         }
-        if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+        if (usePostgresPrimary) {
+          const pool = await ensurePgTables();
+          if (pool) {
+            await pool
+              .query(
+                `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+                [resultDesc || 'Request cancelled by user.', checkoutRequestId],
+              )
+              .catch(() => undefined);
+          }
+        } else if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
           const sbAdmin = createSupabaseAdminClient();
           if (sbAdmin) {
             await sbAdmin
@@ -3093,16 +3263,6 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
               })
               .eq('checkout_request_id', checkoutRequestId)
               .eq('status', 'PENDING');
-          }
-        } else if (isPostgresEnabled) {
-          const pool = await ensurePgTables();
-          if (pool) {
-            await pool
-              .query(
-                `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
-                [resultDesc || 'Request cancelled by user.', checkoutRequestId],
-              )
-              .catch(() => undefined);
           }
         }
       }
@@ -3156,16 +3316,7 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
       return;
     }
 
-    if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
-      const sbAdmin = createSupabaseForRequest();
-      if (sbAdmin) {
-        await sbAdmin
-          .from('mpesa_deposits')
-          .update({ status: 'FAILED', result_desc: 'Request cancelled by user.' })
-          .eq('checkout_request_id', verified.checkoutRequestId)
-          .eq('status', 'PENDING');
-      }
-    } else if (isPostgresEnabled) {
+    if (usePostgresPrimary) {
       const pool = await ensurePgTables();
       if (pool) {
         await pool
@@ -3174,6 +3325,15 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
             ['Request cancelled by user.', verified.checkoutRequestId],
           )
           .catch(() => undefined);
+      }
+    } else if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
+      const sbAdmin = createSupabaseForRequest();
+      if (sbAdmin) {
+        await sbAdmin
+          .from('mpesa_deposits')
+          .update({ status: 'FAILED', result_desc: 'Request cancelled by user.' })
+          .eq('checkout_request_id', verified.checkoutRequestId)
+          .eq('status', 'PENDING');
       }
     }
 
@@ -3218,7 +3378,68 @@ app.post('/api/payments/withdraw', async (req, res) => {
     return;
   }
 
-  if (isSupabaseEnabled && identity.accessToken) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const canonicalUid = await pgResolveCanonicalUid(pool, {
+        uid: identity.uid,
+        email: identity.email,
+        name: identity.name,
+        phone: normalizedPhone,
+      });
+      const debitRes = await pool
+        .query(
+          `UPDATE avx_users
+              SET real_balance = ROUND((real_balance - $1)::numeric, 2),
+                  updated_at = NOW()
+            WHERE uid = $2 AND status = 'ACTIVE' AND real_balance >= $1
+            RETURNING real_balance`,
+          [amountKes, canonicalUid],
+        )
+        .catch(() => null);
+      if (!debitRes || debitRes.rows.length === 0) {
+        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
+        return;
+      }
+      const balanceAfter = Number(debitRes.rows[0].real_balance ?? 0);
+      const taxAmountKes = Number((amountKes * 0.3).toFixed(2));
+      const netPayoutKes = Number((amountKes - taxAmountKes).toFixed(2));
+      const referenceCode = `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const insRes = await pool
+        .query(
+          `INSERT INTO avx_withdrawals
+             (user_uid, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status)
+           VALUES ($1, $2, $3, $4, $5, $6, '3-5 hours', 'PROCESSING')
+           RETURNING id, reference_code, phone, gross_amount_kes, processing_window, status, created_at`,
+          [canonicalUid, referenceCode, normalizedPhone, amountKes, taxAmountKes, netPayoutKes],
+        )
+        .catch(() => null);
+      const wdRow = insRes?.rows?.[0];
+      if (!wdRow) {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [amountKes, canonicalUid],
+          )
+          .catch(() => undefined);
+        res.status(500).json({ error: 'Could not save withdrawal request.' });
+        return;
+      }
+      res.status(201).json({
+        withdrawal: {
+          id: Number(wdRow.id),
+          referenceCode: String(wdRow.reference_code),
+          phone: String(wdRow.phone),
+          grossAmountKes: Number(wdRow.gross_amount_kes),
+          processingWindow: String(wdRow.processing_window),
+          status: String(wdRow.status),
+          createdAt: new Date(wdRow.created_at).toISOString(),
+          balanceAfter,
+        },
+      });
+      return;
+    }
+  } else if (isSupabaseEnabled && identity.accessToken) {
     const sb = createSupabaseForRequest(identity.accessToken);
     if (sb) {
       const { data, error } = await sb.rpc('request_real_withdrawal', {
@@ -3295,61 +3516,6 @@ app.post('/api/payments/withdraw', async (req, res) => {
       });
       return;
     }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      const debitRes = await pool
-        .query(
-          `UPDATE avx_users
-              SET real_balance = ROUND((real_balance - $1)::numeric, 2),
-                  updated_at = NOW()
-            WHERE uid = $2 AND status = 'ACTIVE' AND real_balance >= $1
-            RETURNING real_balance`,
-          [amountKes, identity.uid],
-        )
-        .catch(() => null);
-      if (!debitRes || debitRes.rows.length === 0) {
-        res.status(400).json({ error: 'Insufficient Real balance for this withdrawal.' });
-        return;
-      }
-      const balanceAfter = Number(debitRes.rows[0].real_balance ?? 0);
-      const taxAmountKes = Number((amountKes * 0.3).toFixed(2));
-      const netPayoutKes = Number((amountKes - taxAmountKes).toFixed(2));
-      const referenceCode = `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const insRes = await pool
-        .query(
-          `INSERT INTO avx_withdrawals
-             (user_uid, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status)
-           VALUES ($1, $2, $3, $4, $5, $6, '3-5 hours', 'PROCESSING')
-           RETURNING id, reference_code, phone, gross_amount_kes, processing_window, status, created_at`,
-          [identity.uid, referenceCode, normalizedPhone, amountKes, taxAmountKes, netPayoutKes],
-        )
-        .catch(() => null);
-      const wdRow = insRes?.rows?.[0];
-      if (!wdRow) {
-        await pool
-          .query(
-            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
-            [amountKes, identity.uid],
-          )
-          .catch(() => undefined);
-        res.status(500).json({ error: 'Could not save withdrawal request.' });
-        return;
-      }
-      res.status(201).json({
-        withdrawal: {
-          id: Number(wdRow.id),
-          referenceCode: String(wdRow.reference_code),
-          phone: String(wdRow.phone),
-          grossAmountKes: Number(wdRow.gross_amount_kes),
-          processingWindow: String(wdRow.processing_window),
-          status: String(wdRow.status),
-          createdAt: new Date(wdRow.created_at).toISOString(),
-          balanceAfter,
-        },
-      });
-      return;
-    }
   }
 
   res.status(400).json({
@@ -3366,7 +3532,28 @@ app.get('/api/payments/history', async (req, res) => {
 
   let payments: unknown[] = [];
   let withdrawals: unknown[] = [];
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const canonicalUid = await pgResolveCanonicalUid(pool, identity);
+      const [depRes, wdRes] = await Promise.all([
+        pool
+          .query(
+            'SELECT * FROM avx_mpesa_deposits WHERE user_uid IN ($1, $2) ORDER BY created_at DESC LIMIT 50',
+            [canonicalUid, identity.uid],
+          )
+          .catch(() => ({ rows: [] })),
+        pool
+          .query(
+            'SELECT id, reference_code, phone, gross_amount_kes, processing_window, status, created_at FROM avx_withdrawals WHERE user_uid IN ($1, $2) ORDER BY created_at DESC LIMIT 30',
+            [canonicalUid, identity.uid],
+          )
+          .catch(() => ({ rows: [] })),
+      ]);
+      payments = depRes.rows;
+      withdrawals = wdRes.rows;
+    }
+  } else if (isSupabaseEnabled) {
     const sb = createSupabaseAdminClient() || createSupabaseForRequest(identity.accessToken);
     if (sb) {
       const [depRes, wdRes] = await Promise.all([
@@ -3380,23 +3567,6 @@ app.get('/api/payments/history', async (req, res) => {
       ]);
       if (Array.isArray(depRes.data)) payments = depRes.data;
       if (Array.isArray(wdRes.data)) withdrawals = wdRes.data;
-    }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      const [depRes, wdRes] = await Promise.all([
-        pool
-          .query('SELECT * FROM avx_mpesa_deposits WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 50', [identity.uid])
-          .catch(() => ({ rows: [] })),
-        pool
-          .query(
-            'SELECT id, reference_code, phone, gross_amount_kes, processing_window, status, created_at FROM avx_withdrawals WHERE user_uid = $1 ORDER BY created_at DESC LIMIT 30',
-            [identity.uid],
-          )
-          .catch(() => ({ rows: [] })),
-      ]);
-      payments = depRes.rows;
-      withdrawals = wdRes.rows;
     }
   }
 
@@ -3542,6 +3712,19 @@ function recordServerlessAudit(
     createdAt: new Date().toISOString(),
   });
   if (runtimeAuditLogs.length > 100) runtimeAuditLogs.length = 100;
+
+  if (usePostgresPrimary) {
+    void ensurePgTables().then((pool) => {
+      if (!pool) return;
+      return pool
+        .query(
+          `INSERT INTO avx_audit_logs (actor_email, actor_role, action, target_type, target_id)
+           VALUES ($1, 'SUPER_ADMIN', $2, $3, $4)`,
+          [actorEmail, action, targetType, targetId],
+        )
+        .catch(() => undefined);
+    });
+  }
 }
 
 app.get('/api/admin/overview', async (req, res) => {
@@ -3553,250 +3736,76 @@ app.get('/api/admin/overview', async (req, res) => {
   let withdrawalsList: Record<string, unknown>[] = [];
   const depositsByUid = new Map<string, number>();
 
-  let dataSource: 'supabaseServiceRole' | 'supabaseUserJwt' | 'postgresDatabase' | 'serverlessMemory' =
-    'serverlessMemory';
+  let dataSource:
+    | 'supabaseAuth+neonPostgres'
+    | 'supabaseServiceRole'
+    | 'supabaseUserJwt'
+    | 'postgresDatabase'
+    | 'serverlessMemory' = 'serverlessMemory';
   let dataWarning: string | null = null;
+  let postgresConnected = false;
+  let supabaseAuthConnected = false;
+  let dbAuditLogs: typeof runtimeAuditLogs = [];
   const darajaCfg = getServerlessDarajaConfig();
 
-  if (isSupabaseEnabled) {
-    const sbAdmin = createSupabaseAdminClient();
-    const sb = sbAdmin || createSupabaseForRequest(admin.accessToken);
-    dataSource = sbAdmin ? 'supabaseServiceRole' : 'supabaseUserJwt';
-
-    if (sb) {
-      // 1. If service-role key is available, also list auth.users and backfill any missing public.profiles rows
-      const authUsersById = new Map<
-        string,
-        {
-          id: string;
-          email: string;
-          displayName: string;
-          phone: string | null;
-          referredByCode: string | null;
-          createdAt: string;
-        }
-      >();
-
-      if (sbAdmin) {
-        try {
-          const { data: authList } = await sbAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-          if (authList?.users && Array.isArray(authList.users)) {
-            for (const au of authList.users) {
-              const email = String(au.email || '').trim().toLowerCase();
-              if (!email) continue;
-              const meta = (au.user_metadata || {}) as Record<string, unknown>;
-              const displayName =
-                (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
-                (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
-                email.split('@')[0] ||
-                'Pilot';
-              const phone =
-                (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
-              const rawRef =
-                typeof meta.referred_by_code === 'string'
-                  ? meta.referred_by_code.trim().toUpperCase()
-                  : '';
-              const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
-              authUsersById.set(au.id, {
-                id: au.id,
-                email,
-                displayName,
-                phone,
-                referredByCode,
-                createdAt: au.created_at || new Date().toISOString(),
-              });
-            }
-          }
-        } catch {
-          // Proceed with public.profiles query
-        }
-      }
-
-      const [profRes, depRes, wdRes] = await Promise.all([
-        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(1000),
-        sb.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
-        sb
-          .from('withdrawal_requests')
-          .select(
-            'id, user_id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at',
-          )
-          .order('created_at', { ascending: false })
-          .limit(200),
-      ]);
-
-      const profileRows = !profRes.error && Array.isArray(profRes.data) ? profRes.data : [];
-      const seenProfileUids = new Set<string>();
-
-      for (const row of profileRows) {
-        const uid = String(row.id);
-        seenProfileUids.add(uid);
-        const authMeta = authUsersById.get(uid);
-        const email = String(row.email || authMeta?.email || '').toLowerCase();
-        const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
-        const referralCode = String(row.referral_code || `AVX-${suffix}`).toUpperCase();
-        const referredByCode =
-          ((row.referred_by_code as string | null) ?? authMeta?.referredByCode ?? null)?.toUpperCase() ||
-          null;
-
-        usersList.push({
-          id: stableNumericId(uid),
-          uid,
-          email,
-          displayName: String(row.display_name || authMeta?.displayName || email.split('@')[0] || 'Pilot'),
-          phone: (row.phone as string | null) ?? authMeta?.phone ?? null,
-          avatarUrl: (row.avatar_url as string | null) ?? null,
-          role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
-          status: String(row.status || 'ACTIVE'),
-          ageVerified: Boolean(row.age_verified ?? true),
-          dateOfBirth: null,
-          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
-          jurisdiction: String(row.jurisdiction || 'KE'),
-          referralCode,
-          referredByCode: referredByCode === referralCode ? null : referredByCode,
-          demoBalance: Number(row.demo_balance ?? 10000),
-          sandboxCashBalance: Number(row.real_balance ?? 0),
-          promoCreditBalance: Number(row.promo_credit_balance ?? 0),
-          expiredPromoBalance: Number(row.expired_promo_balance ?? 0),
-          preferences: {},
-          createdAt: String(row.created_at || authMeta?.createdAt || new Date().toISOString()),
-        });
-      }
-
-      // Auto-sync any auth.users not yet present in public.profiles so every registered user shows up
-      if (sbAdmin && authUsersById.size > 0) {
-        const missingToUpsert: Record<string, unknown>[] = [];
-        for (const [uid, au] of authUsersById.entries()) {
-          if (seenProfileUids.has(uid)) continue;
-          const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
-          const referralCode = `AVX-${suffix}`;
-          const validRef =
-            au.referredByCode && au.referredByCode !== referralCode ? au.referredByCode : null;
-
-          usersList.push({
-            id: stableNumericId(uid),
-            uid,
-            email: au.email,
-            displayName: au.displayName,
-            phone: au.phone,
-            avatarUrl: null,
-            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
-            status: 'ACTIVE',
-            ageVerified: true,
-            dateOfBirth: null,
-            kycStatus: 'UNVERIFIED',
-            jurisdiction: 'KE',
-            referralCode,
-            referredByCode: validRef,
-            demoBalance: 10000,
-            sandboxCashBalance: 0,
-            promoCreditBalance: 0,
-            expiredPromoBalance: 0,
-            preferences: {},
-            createdAt: au.createdAt,
-          });
-
-          missingToUpsert.push({
-            id: uid,
-            email: au.email,
-            display_name: au.displayName,
-            phone: au.phone,
-            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
-            referral_code: referralCode,
-            referred_by_code: validRef,
-          });
-        }
-
-        if (missingToUpsert.length > 0) {
-          await sbAdmin
-            .from('profiles')
-            .upsert(missingToUpsert, { onConflict: 'id', ignoreDuplicates: true })
-            .then(() => undefined, () => undefined);
-        }
-      }
-
-      // Sort users newest first
-      usersList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-      const userByUid = new Map(usersList.map((u) => [u.uid, u]));
-
-      if (!depRes.error && Array.isArray(depRes.data)) {
-        for (const d of depRes.data) {
-          if (String(d.status || '').toUpperCase() === 'COMPLETED' && d.user_id) {
-            const uid = String(d.user_id);
-            depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
-          }
-        }
-        paymentsList = depRes.data.map((d) => {
-          const uid = d.user_id ? String(d.user_id) : '';
-          const owner = uid ? userByUid.get(uid) : undefined;
-          return {
-            id: Number(d.id),
-            userUid: uid || undefined,
-            userName: owner?.displayName || undefined,
-            userEmail: owner?.email || undefined,
-            idempotencyKey: d.idempotency_key,
-            provider: 'MPESA',
-            environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
-            phone: d.phone,
-            amountKes: Number(d.amount_kes),
-            currency: 'KES',
-            checkoutRequestId: d.checkout_request_id,
-            merchantRequestId: d.merchant_request_id,
-            mpesaReceipt: d.mpesa_receipt,
-            resultCode: d.status === 'COMPLETED' ? 0 : null,
-            resultDesc: d.result_desc,
-            status: d.status || 'COMPLETED',
-            accountCreditType: 'SANDBOX_CASH',
-            createdAt: d.created_at,
-          };
-        });
-      }
-
-      if (!wdRes.error && Array.isArray(wdRes.data)) {
-        withdrawalsList = wdRes.data.map((w) => {
-          const uid = w.user_id ? String(w.user_id) : '';
-          const owner = uid ? userByUid.get(uid) : undefined;
-          return {
-            id: Number(w.id),
-            userUid: uid || undefined,
-            userName: owner?.displayName || undefined,
-            userEmail: owner?.email || undefined,
-            referenceCode: w.reference_code,
-            phone: w.phone,
-            grossAmountKes: Number(w.gross_amount_kes),
-            taxAmountKes: Number(
-              w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2)),
-            ),
-            netPayoutKes: Number(
-              w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2)),
-            ),
-            processingWindow: w.processing_window || '3-5 hours',
-            status: w.status || 'PROCESSING',
-            createdAt: w.created_at,
-          };
-        });
-      }
-
-      if (!sbAdmin) {
-        if (profRes.error || depRes.error) {
-          dataWarning = `Supabase query restricted (${profRes.error?.message || depRes.error?.message}). Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables and run supabase/schema.sql in Supabase SQL Editor so all registered users, deposits, and influencers load automatically.`;
-        } else if (usersList.length <= 1) {
-          dataWarning =
-            'Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (and re-run supabase/schema.sql in Supabase SQL Editor) to sync all Auth users, M-PESA deposits, and influencer totals directly without RLS restrictions.';
-        }
-      } else if (serviceKeyPrefixedWithVite) {
-        dataWarning =
-          'Security notice: Your Supabase service key is currently named VITE_SUPABASE_SERVICE_ROLE_KEY. Rename it to SUPABASE_SERVICE_ROLE_KEY (without VITE_) in Vercel Environment Variables and redeploy so it stays server-side only.';
-      }
-    }
-  } else if (isPostgresEnabled) {
+  if (usePostgresPrimary) {
     const pool = await ensurePgTables();
     if (pool) {
-      dataSource = 'postgresDatabase';
-      const [uRes, dRes, wRes] = await Promise.all([
+      postgresConnected = true;
+      dataSource = isSupabaseEnabled ? 'supabaseAuth+neonPostgres' : 'postgresDatabase';
+
+      // When Supabase Auth is enabled alongside Neon, sync Supabase Auth users into Neon avx_users
+      if (isSupabaseEnabled) {
+        const sbAdmin = createSupabaseAdminClient();
+        if (sbAdmin) {
+          try {
+            const { data: authList, error: authListErr } = await sbAdmin.auth.admin.listUsers({
+              page: 1,
+              perPage: 1000,
+            });
+            if (!authListErr) {
+              supabaseAuthConnected = true;
+              if (authList?.users && Array.isArray(authList.users)) {
+                for (const au of authList.users) {
+                  const email = String(au.email || '').trim().toLowerCase();
+                  if (!email) continue;
+                  const meta = (au.user_metadata || {}) as Record<string, unknown>;
+                  const displayName =
+                    (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+                    (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+                    email.split('@')[0] ||
+                    'Pilot';
+                  const phone =
+                    (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
+                  const rawRef =
+                    typeof meta.referred_by_code === 'string'
+                      ? meta.referred_by_code.trim().toUpperCase()
+                      : '';
+                  const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
+                  await pgUpsertUser({
+                    uid: au.id,
+                    email,
+                    displayName,
+                    phone,
+                    referredByCode,
+                    createdAt: au.created_at || null,
+                  });
+                }
+              }
+            }
+          } catch {
+            // Supabase Auth listUsers optional; Neon queries still proceed cleanly
+          }
+        } else {
+          supabaseAuthConnected = Boolean(SUPABASE_URL.startsWith('https://') && SUPABASE_ANON_KEY.length >= 20);
+        }
+      }
+
+      const [uRes, dRes, wRes, aRes] = await Promise.all([
         pool.query('SELECT * FROM avx_users ORDER BY created_at DESC LIMIT 1000').catch(() => ({ rows: [] })),
         pool.query('SELECT * FROM avx_mpesa_deposits ORDER BY created_at DESC LIMIT 500').catch(() => ({ rows: [] })),
         pool.query('SELECT * FROM avx_withdrawals ORDER BY created_at DESC LIMIT 200').catch(() => ({ rows: [] })),
+        pool.query('SELECT * FROM avx_audit_logs ORDER BY created_at DESC LIMIT 100').catch(() => ({ rows: [] })),
       ]);
 
       const seenUids = new Set<string>();
@@ -3828,7 +3837,7 @@ app.get('/api/admin/overview', async (req, res) => {
         });
       }
 
-      // Also check if Supabase public.profiles / mpesa_deposits exist in the same Postgres database
+      // Also check if legacy public.profiles / mpesa_deposits exist in the same Postgres database
       const sbProfRes = await pool
         .query('SELECT * FROM public.profiles ORDER BY created_at DESC LIMIT 1000')
         .catch(() => null);
@@ -3946,13 +3955,260 @@ app.get('/api/admin/overview', async (req, res) => {
           createdAt: new Date(w.created_at).toISOString(),
         };
       });
+
+      if (Array.isArray(aRes.rows) && aRes.rows.length > 0) {
+        dbAuditLogs = aRes.rows.map((a) => ({
+          id: Number(a.id),
+          actorEmail: String(a.actor_email || admin.email),
+          actorRole: String(a.actor_role || 'SUPER_ADMIN'),
+          action: String(a.action || 'ADMIN_ACTION'),
+          targetType: String(a.target_type || 'system'),
+          targetId: a.target_id ? String(a.target_id) : null,
+          createdAt: new Date(a.created_at).toISOString(),
+        }));
+      }
+
+      if (serviceKeyPrefixedWithVite) {
+        dataWarning =
+          'Security notice: Your Supabase service key is currently named VITE_SUPABASE_SERVICE_ROLE_KEY. Rename it to SUPABASE_SERVICE_ROLE_KEY (without VITE_) in Vercel Environment Variables and redeploy so it stays server-side only.';
+      }
     } else {
-      dataWarning =
-        'PostgreSQL connection string was detected, but the database could not be reached. Verify DATABASE_URL / POSTGRES_URL in Vercel Environment Variables and redeploy.';
+      dataWarning = lastPgErrorMessage
+        ? `Neon PostgreSQL connection failed (${lastPgErrorMessage}). Verify your pooled DATABASE_URL / POSTGRES_URL in Vercel Environment Variables and redeploy.`
+        : 'Neon PostgreSQL connection string was detected, but the database could not be reached. Verify DATABASE_URL / POSTGRES_URL in Vercel Environment Variables and redeploy.';
+    }
+  } else if (isSupabaseEnabled) {
+    const sbAdmin = createSupabaseAdminClient();
+    const sb = sbAdmin || createSupabaseForRequest(admin.accessToken);
+    dataSource = sbAdmin ? 'supabaseServiceRole' : 'supabaseUserJwt';
+
+    if (sb) {
+      supabaseAuthConnected = true;
+      const authUsersById = new Map<
+        string,
+        {
+          id: string;
+          email: string;
+          displayName: string;
+          phone: string | null;
+          referredByCode: string | null;
+          createdAt: string;
+        }
+      >();
+
+      if (sbAdmin) {
+        try {
+          const { data: authList } = await sbAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+          if (authList?.users && Array.isArray(authList.users)) {
+            for (const au of authList.users) {
+              const email = String(au.email || '').trim().toLowerCase();
+              if (!email) continue;
+              const meta = (au.user_metadata || {}) as Record<string, unknown>;
+              const displayName =
+                (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+                (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+                email.split('@')[0] ||
+                'Pilot';
+              const phone =
+                (typeof meta.phone === 'string' && meta.phone.trim()) || au.phone || null;
+              const rawRef =
+                typeof meta.referred_by_code === 'string'
+                  ? meta.referred_by_code.trim().toUpperCase()
+                  : '';
+              const referredByCode = /^[A-Z0-9-]{4,24}$/.test(rawRef) ? rawRef : null;
+              authUsersById.set(au.id, {
+                id: au.id,
+                email,
+                displayName,
+                phone,
+                referredByCode,
+                createdAt: au.created_at || new Date().toISOString(),
+              });
+            }
+          }
+        } catch {
+          // Proceed with public.profiles query
+        }
+      }
+
+      const [profRes, depRes, wdRes] = await Promise.all([
+        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(1000),
+        sb.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
+        sb
+          .from('withdrawal_requests')
+          .select(
+            'id, user_id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at',
+          )
+          .order('created_at', { ascending: false })
+          .limit(200),
+      ]);
+
+      const profileRows = !profRes.error && Array.isArray(profRes.data) ? profRes.data : [];
+      const seenProfileUids = new Set<string>();
+
+      for (const row of profileRows) {
+        const uid = String(row.id);
+        seenProfileUids.add(uid);
+        const authMeta = authUsersById.get(uid);
+        const email = String(row.email || authMeta?.email || '').toLowerCase();
+        const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+        const referralCode = String(row.referral_code || `AVX-${suffix}`).toUpperCase();
+        const referredByCode =
+          ((row.referred_by_code as string | null) ?? authMeta?.referredByCode ?? null)?.toUpperCase() ||
+          null;
+
+        usersList.push({
+          id: stableNumericId(uid),
+          uid,
+          email,
+          displayName: String(row.display_name || authMeta?.displayName || email.split('@')[0] || 'Pilot'),
+          phone: (row.phone as string | null) ?? authMeta?.phone ?? null,
+          avatarUrl: (row.avatar_url as string | null) ?? null,
+          role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+          status: String(row.status || 'ACTIVE'),
+          ageVerified: Boolean(row.age_verified ?? true),
+          dateOfBirth: null,
+          kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+          jurisdiction: String(row.jurisdiction || 'KE'),
+          referralCode,
+          referredByCode: referredByCode === referralCode ? null : referredByCode,
+          demoBalance: Number(row.demo_balance ?? 10000),
+          sandboxCashBalance: Number(row.real_balance ?? 0),
+          promoCreditBalance: Number(row.promo_credit_balance ?? 0),
+          expiredPromoBalance: Number(row.expired_promo_balance ?? 0),
+          preferences: {},
+          createdAt: String(row.created_at || authMeta?.createdAt || new Date().toISOString()),
+        });
+      }
+
+      if (sbAdmin && authUsersById.size > 0) {
+        const missingToUpsert: Record<string, unknown>[] = [];
+        for (const [uid, au] of authUsersById.entries()) {
+          if (seenProfileUids.has(uid)) continue;
+          const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase().padStart(6, 'X');
+          const referralCode = `AVX-${suffix}`;
+          const validRef =
+            au.referredByCode && au.referredByCode !== referralCode ? au.referredByCode : null;
+
+          usersList.push({
+            id: stableNumericId(uid),
+            uid,
+            email: au.email,
+            displayName: au.displayName,
+            phone: au.phone,
+            avatarUrl: null,
+            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+            status: 'ACTIVE',
+            ageVerified: true,
+            dateOfBirth: null,
+            kycStatus: 'UNVERIFIED',
+            jurisdiction: 'KE',
+            referralCode,
+            referredByCode: validRef,
+            demoBalance: 10000,
+            sandboxCashBalance: 0,
+            promoCreditBalance: 0,
+            expiredPromoBalance: 0,
+            preferences: {},
+            createdAt: au.createdAt,
+          });
+
+          missingToUpsert.push({
+            id: uid,
+            email: au.email,
+            display_name: au.displayName,
+            phone: au.phone,
+            role: au.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : 'USER',
+            referral_code: referralCode,
+            referred_by_code: validRef,
+          });
+        }
+
+        if (missingToUpsert.length > 0) {
+          await sbAdmin
+            .from('profiles')
+            .upsert(missingToUpsert, { onConflict: 'id', ignoreDuplicates: true })
+            .then(() => undefined, () => undefined);
+        }
+      }
+
+      usersList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      const userByUid = new Map(usersList.map((u) => [u.uid, u]));
+
+      if (!depRes.error && Array.isArray(depRes.data)) {
+        for (const d of depRes.data) {
+          if (String(d.status || '').toUpperCase() === 'COMPLETED' && d.user_id) {
+            const uid = String(d.user_id);
+            depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
+          }
+        }
+        paymentsList = depRes.data.map((d) => {
+          const uid = d.user_id ? String(d.user_id) : '';
+          const owner = uid ? userByUid.get(uid) : undefined;
+          return {
+            id: Number(d.id),
+            userUid: uid || undefined,
+            userName: owner?.displayName || undefined,
+            userEmail: owner?.email || undefined,
+            idempotencyKey: d.idempotency_key,
+            provider: 'MPESA',
+            environment: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
+            phone: d.phone,
+            amountKes: Number(d.amount_kes),
+            currency: 'KES',
+            checkoutRequestId: d.checkout_request_id,
+            merchantRequestId: d.merchant_request_id,
+            mpesaReceipt: d.mpesa_receipt,
+            resultCode: d.status === 'COMPLETED' ? 0 : null,
+            resultDesc: d.result_desc,
+            status: d.status || 'COMPLETED',
+            accountCreditType: 'SANDBOX_CASH',
+            createdAt: d.created_at,
+          };
+        });
+      }
+
+      if (!wdRes.error && Array.isArray(wdRes.data)) {
+        withdrawalsList = wdRes.data.map((w) => {
+          const uid = w.user_id ? String(w.user_id) : '';
+          const owner = uid ? userByUid.get(uid) : undefined;
+          return {
+            id: Number(w.id),
+            userUid: uid || undefined,
+            userName: owner?.displayName || undefined,
+            userEmail: owner?.email || undefined,
+            referenceCode: w.reference_code,
+            phone: w.phone,
+            grossAmountKes: Number(w.gross_amount_kes),
+            taxAmountKes: Number(
+              w.tax_amount_kes ?? Number((Number(w.gross_amount_kes) * 0.3).toFixed(2)),
+            ),
+            netPayoutKes: Number(
+              w.net_payout_kes ?? Number((Number(w.gross_amount_kes) * 0.7).toFixed(2)),
+            ),
+            processingWindow: w.processing_window || '3-5 hours',
+            status: w.status || 'PROCESSING',
+            createdAt: w.created_at,
+          };
+        });
+      }
+
+      if (!sbAdmin) {
+        if (profRes.error || depRes.error) {
+          dataWarning = `Supabase query restricted (${profRes.error?.message || depRes.error?.message}). Add DATABASE_URL (Neon PostgreSQL) or SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables and redeploy.`;
+        } else if (usersList.length <= 1) {
+          dataWarning =
+            'Connect Neon PostgreSQL (DATABASE_URL) or add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables to sync all registered users, deposits, and influencer totals.';
+        }
+      } else if (serviceKeyPrefixedWithVite) {
+        dataWarning =
+          'Security notice: Your Supabase service key is currently named VITE_SUPABASE_SERVICE_ROLE_KEY. Rename it to SUPABASE_SERVICE_ROLE_KEY (without VITE_) in Vercel Environment Variables and redeploy so it stays server-side only.';
+      }
     }
   } else {
     dataWarning =
-      'No cloud database environment variables are active on this Vercel server yet. Add SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY (or connect a Postgres database via DATABASE_URL / POSTGRES_URL) in Vercel Project Settings -> Environment Variables, then click Redeploy.';
+      'No cloud database or Supabase Auth environment variables are active on this Vercel server yet. Add SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY (for Auth) and DATABASE_URL (for Neon PostgreSQL) in Vercel Project Settings -> Environment Variables, then click Redeploy.';
   }
 
   // Merge any accounts & deposits recorded in warm serverless memory so nothing is hidden
@@ -4111,19 +4367,21 @@ app.get('/api/admin/overview', async (req, res) => {
   const crashes = getRecentDeterministicCrashes(20);
 
   const auditLogsPayload =
-    runtimeAuditLogs.length > 0
-      ? runtimeAuditLogs
-      : [
-          {
-            id: 1,
-            actorEmail: admin.email,
-            actorRole: 'SUPER_ADMIN',
-            action: 'ADMIN_CONTROL_CENTER_ACCESSED',
-            targetType: 'vercel_api',
-            targetId: dataSource,
-            createdAt: new Date().toISOString(),
-          },
-        ];
+    dbAuditLogs.length > 0
+      ? dbAuditLogs
+      : runtimeAuditLogs.length > 0
+        ? runtimeAuditLogs
+        : [
+            {
+              id: 1,
+              actorEmail: admin.email,
+              actorRole: 'SUPER_ADMIN',
+              action: 'ADMIN_CONTROL_CENTER_ACCESSED',
+              targetType: 'vercel_api',
+              targetId: dataSource,
+              createdAt: new Date().toISOString(),
+            },
+          ];
 
   res.json({
     admin: { id: stableNumericId(admin.uid), email: admin.email, role: 'SUPER_ADMIN' },
@@ -4136,6 +4394,9 @@ app.get('/api/admin/overview', async (req, res) => {
       hasSupabaseServiceKey: Boolean(SUPABASE_SERVICE_KEY && SUPABASE_SERVICE_KEY.length >= 20),
       serviceKeyPrefixedWithVite,
       hasPostgresUrl: isPostgresEnabled,
+      postgresConnected,
+      supabaseAuthConnected,
+      architectureMode: ARCHITECTURE_MODE,
       mpesaConfigured: darajaCfg.hasCreds,
       mpesaEnv: darajaCfg.isProd ? 'PRODUCTION' : 'SANDBOX',
     },
@@ -4269,7 +4530,35 @@ app.patch('/api/admin/users/:id', async (req, res) => {
     return;
   }
 
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool && (targetUid || targetEmail)) {
+      const sets: string[] = ['updated_at = NOW()'];
+      const vals: unknown[] = [];
+      if (updates.status) {
+        vals.push(updates.status);
+        sets.push(`status = $${vals.length}`);
+      }
+      if (updates.kyc_status) {
+        vals.push(updates.kyc_status);
+        sets.push(`kyc_status = $${vals.length}`);
+      }
+      if (updates.role) {
+        vals.push(updates.role);
+        sets.push(`role = $${vals.length}`);
+      }
+      const whereClause = targetUid ? `uid = $${vals.length + 1}` : `LOWER(email) = $${vals.length + 1}`;
+      vals.push(targetUid || targetEmail);
+      const upd = await pool
+        .query(`UPDATE avx_users SET ${sets.join(', ')} WHERE ${whereClause} RETURNING uid, email, status, kyc_status, role`, vals)
+        .catch(() => null);
+      if (upd && upd.rows.length > 0) {
+        recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'avx_users', String(upd.rows[0].uid));
+        res.json({ ok: true, user: upd.rows[0] });
+        return;
+      }
+    }
+  } else if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
       let query = sbAdmin.from('profiles').update(updates);
@@ -4307,34 +4596,6 @@ app.patch('/api/admin/users/:id', async (req, res) => {
       res.json({ ok: true, user: data });
       return;
     }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool && (targetUid || targetEmail)) {
-      const sets: string[] = ['updated_at = NOW()'];
-      const vals: unknown[] = [];
-      if (updates.status) {
-        vals.push(updates.status);
-        sets.push(`status = $${vals.length}`);
-      }
-      if (updates.kyc_status) {
-        vals.push(updates.kyc_status);
-        sets.push(`kyc_status = $${vals.length}`);
-      }
-      if (updates.role) {
-        vals.push(updates.role);
-        sets.push(`role = $${vals.length}`);
-      }
-      const whereClause = targetUid ? `uid = $${vals.length + 1}` : `LOWER(email) = $${vals.length + 1}`;
-      vals.push(targetUid || targetEmail);
-      const upd = await pool
-        .query(`UPDATE avx_users SET ${sets.join(', ')} WHERE ${whereClause} RETURNING uid, email, status, kyc_status, role`, vals)
-        .catch(() => null);
-      if (upd && upd.rows.length > 0) {
-        recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'avx_users', String(upd.rows[0].uid));
-        res.json({ ok: true, user: upd.rows[0] });
-        return;
-      }
-    }
   }
 
   recordServerlessAudit(admin.email, 'ADMIN_USER_UPDATED', 'users', targetUid || req.params.id);
@@ -4354,7 +4615,53 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
     return;
   }
 
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const exRes = await pool
+        .query('SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE id = $1 LIMIT 1', [id])
+        .catch(() => null);
+      const existing = exRes?.rows?.[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Deposit record not found.' });
+        return;
+      }
+      if (existing.status !== 'PENDING') {
+        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+        return;
+      }
+      const finalReceipt =
+        status === 'COMPLETED'
+          ? receipt || existing.mpesa_receipt || `ADM${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+          : existing.mpesa_receipt;
+      const upd = await pool
+        .query(
+          `UPDATE avx_mpesa_deposits SET status = $1, mpesa_receipt = $2, result_desc = $3 WHERE id = $4 AND status = 'PENDING' RETURNING id`,
+          [
+            status,
+            finalReceipt,
+            status === 'COMPLETED' ? 'Verified and credited by administrator.' : 'Marked failed by administrator.',
+            id,
+          ],
+        )
+        .catch(() => null);
+      if (!upd || upd.rows.length === 0) {
+        res.status(400).json({ error: 'Deposit already processed.' });
+        return;
+      }
+      if (status === 'COMPLETED') {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [Number(existing.amount_kes), existing.user_uid],
+          )
+          .catch(() => undefined);
+      }
+      recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'avx_mpesa_deposits', String(id));
+      res.json({ ok: true, id, status, mpesaReceipt: finalReceipt });
+      return;
+    }
+  } else if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
       const { data: existing, error: fetchErr } = await sbAdmin
@@ -4427,52 +4734,6 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
       }
       recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'mpesa_deposits', String(id));
       res.json({ ok: true, id, status, data });
-      return;
-    }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      const exRes = await pool
-        .query('SELECT id, user_uid, amount_kes, status, mpesa_receipt FROM avx_mpesa_deposits WHERE id = $1 LIMIT 1', [id])
-        .catch(() => null);
-      const existing = exRes?.rows?.[0];
-      if (!existing) {
-        res.status(404).json({ error: 'Deposit record not found.' });
-        return;
-      }
-      if (existing.status !== 'PENDING') {
-        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
-        return;
-      }
-      const finalReceipt =
-        status === 'COMPLETED'
-          ? receipt || existing.mpesa_receipt || `ADM${crypto.randomBytes(4).toString('hex').toUpperCase()}`
-          : existing.mpesa_receipt;
-      const upd = await pool
-        .query(
-          `UPDATE avx_mpesa_deposits SET status = $1, mpesa_receipt = $2, result_desc = $3 WHERE id = $4 AND status = 'PENDING' RETURNING id`,
-          [
-            status,
-            finalReceipt,
-            status === 'COMPLETED' ? 'Verified and credited by administrator.' : 'Marked failed by administrator.',
-            id,
-          ],
-        )
-        .catch(() => null);
-      if (!upd || upd.rows.length === 0) {
-        res.status(400).json({ error: 'Deposit already processed.' });
-        return;
-      }
-      if (status === 'COMPLETED') {
-        await pool
-          .query(
-            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
-            [Number(existing.amount_kes), existing.user_uid],
-          )
-          .catch(() => undefined);
-      }
-      recordServerlessAudit(admin.email, `ADMIN_DEPOSIT_${status}`, 'avx_mpesa_deposits', String(id));
-      res.json({ ok: true, id, status, mpesaReceipt: finalReceipt });
       return;
     }
   }
@@ -4582,7 +4843,44 @@ app.patch('/api/admin/withdrawals/:id', async (req, res) => {
     res.status(400).json({ error: 'Invalid withdrawal update request.' });
     return;
   }
-  if (isSupabaseEnabled) {
+  if (usePostgresPrimary) {
+    const pool = await ensurePgTables();
+    if (pool) {
+      const exRes = await pool
+        .query('SELECT id, user_uid, gross_amount_kes, status FROM avx_withdrawals WHERE id = $1 LIMIT 1', [id])
+        .catch(() => null);
+      const existing = exRes?.rows?.[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Withdrawal request not found.' });
+        return;
+      }
+      if (existing.status !== 'PROCESSING') {
+        res.status(400).json({ error: `Withdrawal is already ${existing.status}.` });
+        return;
+      }
+      const upd = await pool
+        .query(
+          `UPDATE avx_withdrawals SET status = $1, updated_at = NOW() WHERE id = $2 AND status = 'PROCESSING' RETURNING id`,
+          [status, id],
+        )
+        .catch(() => null);
+      if (!upd || upd.rows.length === 0) {
+        res.status(400).json({ error: 'Withdrawal already processed.' });
+        return;
+      }
+      if (status === 'REJECTED') {
+        await pool
+          .query(
+            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
+            [Number(existing.gross_amount_kes), existing.user_uid],
+          )
+          .catch(() => undefined);
+      }
+      recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'avx_withdrawals', String(id));
+      res.json({ ok: true, id, status });
+      return;
+    }
+  } else if (isSupabaseEnabled) {
     const sbAdmin = createSupabaseAdminClient();
     if (sbAdmin) {
       const { data: existing } = await sbAdmin
@@ -4638,43 +4936,6 @@ app.patch('/api/admin/withdrawals/:id', async (req, res) => {
       res.json({ ok: true, id, status });
       return;
     }
-  } else if (isPostgresEnabled) {
-    const pool = await ensurePgTables();
-    if (pool) {
-      const exRes = await pool
-        .query('SELECT id, user_uid, gross_amount_kes, status FROM avx_withdrawals WHERE id = $1 LIMIT 1', [id])
-        .catch(() => null);
-      const existing = exRes?.rows?.[0];
-      if (!existing) {
-        res.status(404).json({ error: 'Withdrawal request not found.' });
-        return;
-      }
-      if (existing.status !== 'PROCESSING') {
-        res.status(400).json({ error: `Withdrawal is already ${existing.status}.` });
-        return;
-      }
-      const upd = await pool
-        .query(
-          `UPDATE avx_withdrawals SET status = $1, updated_at = NOW() WHERE id = $2 AND status = 'PROCESSING' RETURNING id`,
-          [status, id],
-        )
-        .catch(() => null);
-      if (!upd || upd.rows.length === 0) {
-        res.status(400).json({ error: 'Withdrawal already processed.' });
-        return;
-      }
-      if (status === 'REJECTED') {
-        await pool
-          .query(
-            `UPDATE avx_users SET real_balance = ROUND((real_balance + $1)::numeric, 2), updated_at = NOW() WHERE uid = $2`,
-            [Number(existing.gross_amount_kes), existing.user_uid],
-          )
-          .catch(() => undefined);
-      }
-      recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'avx_withdrawals', String(id));
-      res.json({ ok: true, id, status });
-      return;
-    }
   }
   recordServerlessAudit(admin.email, `ADMIN_WITHDRAWAL_${status}`, 'withdrawal_requests', String(id));
   res.json({ ok: true, id, status });
@@ -4688,8 +4949,34 @@ app.get('/api/admin/diagnostics', async (req, res) => {
   let dbLatencyMs = 1;
   let dbDetail = 'Serverless runtime ready';
 
-  if (isSupabaseEnabled) {
-    const sb = createSupabaseForRequest(admin.accessToken);
+  if (usePostgresPrimary) {
+    const dbStart = Date.now();
+    const pool = await ensurePgTables();
+    if (pool) {
+      try {
+        await pool.query('SELECT 1');
+        dbLatencyMs = Date.now() - dbStart;
+        dbOk = true;
+        dbDetail = isSupabaseEnabled
+          ? `Neon PostgreSQL verified in ${dbLatencyMs}ms · Supabase Auth active`
+          : `Neon PostgreSQL verified in ${dbLatencyMs}ms`;
+      } catch (err: unknown) {
+        dbLatencyMs = Date.now() - dbStart;
+        dbOk = false;
+        dbDetail =
+          err instanceof Error
+            ? `Neon PostgreSQL query failed: ${err.message.slice(0, 120)}`
+            : 'Neon PostgreSQL connection failed — verify DATABASE_URL / POSTGRES_URL';
+      }
+    } else {
+      dbLatencyMs = Date.now() - dbStart;
+      dbOk = false;
+      dbDetail = lastPgErrorMessage
+        ? `Neon PostgreSQL connection failed: ${lastPgErrorMessage}`
+        : 'Neon PostgreSQL connection failed — verify DATABASE_URL / POSTGRES_URL';
+    }
+  } else if (isSupabaseEnabled) {
+    const sb = createSupabaseAdminClient() || createSupabaseForRequest(admin.accessToken);
     const dbStart = Date.now();
     try {
       const { error } = sb
@@ -4708,20 +4995,10 @@ app.get('/api/admin/diagnostics', async (req, res) => {
       dbOk = false;
       dbDetail = 'Supabase connection failed';
     }
-  } else if (isPostgresEnabled) {
-    const dbStart = Date.now();
-    const pool = await ensurePgTables();
-    dbLatencyMs = Date.now() - dbStart;
-    if (pool) {
-      dbOk = true;
-      dbDetail = `PostgreSQL database verified in ${dbLatencyMs}ms`;
-    } else {
-      dbOk = false;
-      dbDetail = 'PostgreSQL connection failed — verify DATABASE_URL / POSTGRES_URL';
-    }
   } else {
     dbOk = false;
-    dbDetail = 'No cloud database env vars configured on Vercel (add SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_SERVICE_ROLE_KEY or POSTGRES_URL and redeploy)';
+    dbDetail =
+      'No cloud database env vars configured on Vercel (add SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_SERVICE_ROLE_KEY for Auth and DATABASE_URL for Neon PostgreSQL, then redeploy)';
   }
 
   const mem = process.memoryUsage();
