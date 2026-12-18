@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Gift,
   LogIn,
+  Play,
   ShieldCheck,
   Smartphone,
   Wallet,
@@ -117,12 +118,20 @@ export default function LandingPage({
             </p>
 
             <div className="flex flex-wrap items-center gap-3.5 pt-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('aviator')}
+                className="px-7 py-3.5 rounded-lg bg-gradient-to-r from-[#E51E2E] via-[#F12E3B] to-[#C81625] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_28px_rgba(241,46,59,0.5)] border border-[#FF6B75]/40 transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>PLAY NOW</span>
+              </button>
               {user ? (
                 <>
                   <button
                     type="button"
                     onClick={onOpenDeposit}
-                    className="px-6 py-3 rounded-lg bg-gradient-to-r from-[#28A909] to-[#1D8406] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_24px_rgba(40,169,9,0.4)] transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="px-6 py-3.5 rounded-lg bg-gradient-to-r from-[#28A909] to-[#1D8406] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_24px_rgba(40,169,9,0.4)] transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Wallet className="w-4 h-4" />
                     <span>DEPOSIT VIA M-PESA</span>
@@ -130,7 +139,7 @@ export default function LandingPage({
                   <button
                     type="button"
                     onClick={() => onNavigate('profile')}
-                    className="px-6 py-3 rounded-lg bg-[#111524]/85 hover:bg-[#1A2036] border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="px-6 py-3.5 rounded-lg bg-[#111524]/85 hover:bg-[#1A2036] border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <span>PROFILE &amp; WALLET</span>
                   </button>
@@ -139,7 +148,7 @@ export default function LandingPage({
                 <button
                   type="button"
                   onClick={onSignIn}
-                  className="px-7 py-3.5 rounded-lg bg-gradient-to-r from-[#E51E2E] via-[#F12E3B] to-[#C81625] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_28px_rgba(241,46,59,0.5)] border border-[#FF6B75]/40 transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-6 py-3.5 rounded-lg bg-[#111524]/85 hover:bg-[#1A2036] border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <LogIn className="w-4 h-4" />
                   <span>SIGN IN / CREATE ACCOUNT</span>
