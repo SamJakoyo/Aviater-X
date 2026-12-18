@@ -3,15 +3,10 @@ import { X, Smartphone, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import {
   authFetch,
   extractErrorMessage,
-  isStaticHost404,
   parseJsonSafe,
   recordFallbackDeposit,
 } from '../lib/firebase.ts';
-import {
-  getSupabaseAccessToken,
-  isSupabaseConfigured,
-  supabaseRecordDeposit,
-} from '../lib/supabase.ts';
+import { isSupabaseConfigured } from '../lib/supabase.ts';
 import type { UserProfile } from '../types.ts';
 
 interface MpesaDepositModalProps {
@@ -28,11 +23,8 @@ interface PendingStk {
   amountKes: number;
   phone: string;
   mode: string;
-  darajaSent: boolean;
   statusToken?: string;
   customerMessage: string;
-  sandboxConfirmSignature?: string;
-  sandboxCancelSignature?: string;
 }
 
 const QUICK_AMOUNTS = [100, 250, 500, 1000];
@@ -46,11 +38,10 @@ export default function MpesaDepositModal({
 }: MpesaDepositModalProps) {
   const [phone, setPhone] = useState(user?.phone || '');
   const [amount, setAmount] = useState('');
-  const [step, setStep] = useState<'form' | 'polling' | 'handset' | 'done' | 'failed'>('form');
+  const [step, setStep] = useState<'form' | 'polling' | 'done' | 'failed'>('form');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingStk, setPendingStk] = useState<PendingStk | null>(null);
-  const [sandboxPin, setSandboxPin] = useState('');
   const [receipt, setReceipt] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [failReason, setFailReason] = useState<string>('No amount was charged. You can try again anytime.');
@@ -62,9 +53,9 @@ export default function MpesaDepositModal({
     }
   }, [user?.phone, phone]);
 
-  // Poll real Daraja STK Push status every 3s while user confirms PIN on their phone
+  // Poll real Safaricom Daraja STK Push status every 3s while user confirms PIN on their phone
   useEffect(() => {
-    if (!open || step !== 'polling' || !pendingStk?.darajaSent) return;
+    if (!open || step !== 'polling' || !pendingStk) return;
     let active = true;
     let attempts = 0;
 
@@ -112,7 +103,9 @@ export default function MpesaDepositModal({
       }
 
       if (attempts >= 40 && active) {
-        setStatusMessage('Still waiting for M-PESA confirmation. Tap "Check Status Now" after entering your PIN.');
+        setStatusMessage(
+          'Still waiting for Safaricom M-PESA confirmation. Tap "Check Status Now" after entering your PIN on your phone.',
+        );
       }
     };
 
@@ -134,7 +127,6 @@ export default function MpesaDepositModal({
     setStep('form');
     setError(null);
     setPendingStk(null);
-    setSandboxPin('');
     setReceipt(null);
     setStatusMessage('');
     setFailReason('No amount was charged. You can try again anytime.');
@@ -192,6 +184,7 @@ export default function MpesaDepositModal({
   const handleInitiateStk = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNeedsReauth(false);
     if (!Number.isFinite(parsedAmount) || parsedAmount < 10) {
       setError('Enter an amount of at least KSh 10.');
       return;
@@ -213,67 +206,33 @@ export default function MpesaDepositModal({
           idempotencyKey,
         }),
       });
-      const { parsed: data, rawText } = await parseJsonSafe<{
+      const { parsed: data } = await parseJsonSafe<{
         transaction?: {
           checkoutRequestId: string;
           merchantRequestId: string;
           amountKes: number;
           phone: string;
         };
-        mode?: 'PRODUCTION' | 'LIVE' | 'SANDBOX';
+        mode?: 'PRODUCTION' | 'SANDBOX';
         darajaSent?: boolean;
         statusToken?: string;
         customerMessage?: string;
-        sandboxConfirmSignature?: string | null;
-        sandboxCancelSignature?: string | null;
         error?: unknown;
       }>(res);
 
-      if (isStaticHost404(res, rawText, data as Record<string, unknown> | null) && user) {
-        setPendingStk({
-          checkoutRequestId: isSupabaseConfigured
-            ? `SUPABASE-${idempotencyKey}`
-            : `STATIC-${Date.now()}`,
-          merchantRequestId: `MR-${Date.now()}`,
-          amountKes: parsedAmount,
-          phone: phone.trim(),
-          mode: 'SANDBOX',
-          darajaSent: false,
-          customerMessage: 'Enter your M-PESA PIN to complete your deposit.',
-          sandboxConfirmSignature: isSupabaseConfigured ? 'SUPABASE_CONFIRM' : 'STATIC_CONFIRM',
-          sandboxCancelSignature: isSupabaseConfigured ? 'SUPABASE_CANCEL' : 'STATIC_CANCEL',
-        });
-        setStep('handset');
-        return;
-      }
-
       if (res.status === 401) {
-        if (isSupabaseConfigured && user) {
-          const liveSbToken = await getSupabaseAccessToken();
-          if (liveSbToken) {
-            setPendingStk({
-              checkoutRequestId: `SUPABASE-${idempotencyKey}`,
-              merchantRequestId: `MR-${Date.now()}`,
-              amountKes: parsedAmount,
-              phone: phone.trim(),
-              mode: 'SANDBOX',
-              darajaSent: false,
-              customerMessage: 'Enter your M-PESA PIN to complete your deposit.',
-              sandboxConfirmSignature: 'SUPABASE_CONFIRM',
-              sandboxCancelSignature: 'SUPABASE_CANCEL',
-            });
-            setStep('handset');
-            return;
-          }
-        }
         setNeedsReauth(true);
         setError('Your login session expired or needs to be refreshed before sending an M-PESA STK Push.');
         return;
       }
 
-      if (!res.ok || !data?.transaction) {
-        setNeedsReauth(false);
-        setError(extractErrorMessage(data?.error, 'Unable to initiate STK Push right now. Please try again.'));
+      if (!res.ok || !data?.transaction || !data?.darajaSent) {
+        setError(
+          extractErrorMessage(
+            data?.error,
+            'Unable to send Safaricom M-PESA STK Push. Check your server Daraja M-PESA credentials.',
+          ),
+        );
         return;
       }
 
@@ -282,112 +241,17 @@ export default function MpesaDepositModal({
         merchantRequestId: data.transaction.merchantRequestId,
         amountKes: data.transaction.amountKes,
         phone: data.transaction.phone,
-        mode: data.mode || 'SANDBOX',
-        darajaSent: Boolean(data.darajaSent),
+        mode: data.mode || 'PRODUCTION',
         statusToken: data.statusToken,
         customerMessage:
           data.customerMessage ||
-          (data.darajaSent
-            ? 'M-PESA prompt sent to your phone. Enter your M-PESA PIN on your handset.'
-            : 'Enter your M-PESA PIN below to complete your deposit.'),
-        sandboxConfirmSignature: data.sandboxConfirmSignature ?? undefined,
-        sandboxCancelSignature: data.sandboxCancelSignature ?? undefined,
+          'M-PESA STK Push sent to your phone. Enter your M-PESA PIN on your handset to complete.',
       };
       setPendingStk(nextPending);
       setStatusMessage(nextPending.customerMessage);
-      setStep(nextPending.darajaSent ? 'polling' : 'handset');
+      setStep('polling');
     } catch {
       setError('Network error connecting to M-PESA.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSandboxHandsetDecision = async (approve: boolean) => {
-    if (!pendingStk) return;
-    if (approve && sandboxPin.trim().length < 4) {
-      setError('Enter your 4-digit PIN to confirm.');
-      return;
-    }
-    setError(null);
-    setSubmitting(true);
-    try {
-      if (pendingStk.checkoutRequestId.startsWith('SUPABASE-') && isSupabaseConfigured) {
-        if (approve) {
-          const result = await supabaseRecordDeposit({
-            phone: pendingStk.phone,
-            amountKes: pendingStk.amountKes,
-            idempotencyKey: pendingStk.checkoutRequestId.replace('SUPABASE-', ''),
-          });
-          await onBalanceUpdated();
-          setReceipt(result.receipt);
-          setStep('done');
-        } else {
-          setStep('failed');
-        }
-        return;
-      }
-
-      if (pendingStk.checkoutRequestId.startsWith('STATIC-') && user) {
-        if (approve) {
-          const result = recordFallbackDeposit({
-            email: user.email,
-            phone: pendingStk.phone,
-            amountKes: pendingStk.amountKes,
-          });
-          await onBalanceUpdated();
-          setReceipt(result?.receipt || 'VERIFIED');
-          setStep('done');
-        } else {
-          setStep('failed');
-        }
-        return;
-      }
-
-      const res = await authFetch('/api/payments/mpesa/callback', {
-        method: 'POST',
-        body: JSON.stringify({
-          checkoutRequestId: pendingStk.checkoutRequestId,
-          resultCode: approve ? 0 : 1032,
-          resultDesc: approve
-            ? 'The service request is processed successfully.'
-            : 'Request cancelled by user.',
-          signature: approve
-            ? pendingStk.sandboxConfirmSignature
-            : pendingStk.sandboxCancelSignature,
-        }),
-      });
-      const { parsed: data } = await parseJsonSafe<{
-        transaction?: { mpesaReceipt?: string };
-        sandboxCashBalance?: number;
-        error?: unknown;
-      }>(res);
-      if (!res.ok || !data) {
-        setError(extractErrorMessage(data?.error, 'Deposit confirmation failed. Please try again.'));
-        return;
-      }
-
-      if (approve && data.sandboxCashBalance === undefined && !isSupabaseConfigured && user) {
-        recordFallbackDeposit({
-          email: user.email,
-          phone: pendingStk.phone,
-          amountKes: pendingStk.amountKes,
-        });
-      }
-
-      await onBalanceUpdated();
-      if (approve) {
-        setReceipt(data.transaction?.mpesaReceipt || 'VERIFIED');
-        setStep('done');
-      } else {
-        setStep('failed');
-      }
-    } catch (err: unknown) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Unable to confirm deposit. Please try again.',
-      );
     } finally {
       setSubmitting(false);
     }
@@ -438,7 +302,7 @@ export default function MpesaDepositModal({
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2.5">
+                <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2.5 leading-relaxed">
                   <div>{error}</div>
                   {needsReauth && (
                     <button
@@ -511,15 +375,15 @@ export default function MpesaDepositModal({
                     {submitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Sending STK Push...</span>
+                        <span>Sending M-PESA STK Push...</span>
                       </>
                     ) : (
                       <>
                         <Smartphone className="w-4 h-4" />
                         <span>
                           {parsedAmount >= 10
-                            ? `Deposit KSh ${parsedAmount.toLocaleString()}`
-                            : 'Deposit via M-PESA'}
+                            ? `Send STK Push (KSh ${parsedAmount.toLocaleString()})`
+                            : 'Send M-PESA STK Push'}
                         </span>
                       </>
                     )}
@@ -538,13 +402,13 @@ export default function MpesaDepositModal({
                         Check Your Phone
                       </h3>
                       <p className="text-xs text-[#C5CAD3] mt-1 leading-relaxed">
-                        An M-PESA STK Push for{' '}
+                        A real Safaricom M-PESA STK Push for{' '}
                         <span className="font-mono font-bold text-[#28A909]">
                           KSh {pendingStk.amountKes.toLocaleString()}
                         </span>{' '}
                         has been sent to{' '}
                         <span className="font-mono text-white">{pendingStk.phone}</span>. Enter
-                        your M-PESA PIN on your handset to complete.
+                        your M-PESA PIN on your phone to complete payment.
                       </p>
                     </div>
                     {statusMessage && (
@@ -565,51 +429,6 @@ export default function MpesaDepositModal({
                         className="py-2.5 text-xs font-bold text-white bg-[#28A909] hover:bg-[#31C20D] disabled:opacity-60 rounded-lg cursor-pointer"
                       >
                         {submitting ? 'Checking...' : 'Check Status Now'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {step === 'handset' && pendingStk && (
-                <div className="space-y-4">
-                  <div className="p-4 rounded-xl bg-[#080A10] border border-[#28A909]/40 space-y-3">
-                    <div className="flex items-center justify-between text-xs text-[#9299A6]">
-                      <span>M-PESA Prompt</span>
-                      <span className="font-mono">{pendingStk.phone}</span>
-                    </div>
-                    <p className="text-sm text-white leading-relaxed">
-                      Confirm payment of{' '}
-                      <span className="font-mono font-bold text-[#28A909]">
-                        KSh {pendingStk.amountKes.toLocaleString()}
-                      </span>{' '}
-                      to <span className="font-semibold">AVIATOR X</span>.
-                    </p>
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={4}
-                      value={sandboxPin}
-                      onChange={(e) => setSandboxPin(e.target.value.replace(/\D/g, ''))}
-                      placeholder="Enter 4-digit PIN"
-                      className="w-full px-3.5 py-2.5 bg-[#141720] border border-white/15 rounded-lg text-center text-base tracking-[0.4em] font-mono text-white focus:outline-none focus:border-[#28A909]"
-                    />
-                    <div className="grid grid-cols-2 gap-2.5 pt-1">
-                      <button
-                        type="button"
-                        disabled={submitting}
-                        onClick={() => handleSandboxHandsetDecision(false)}
-                        className="py-2.5 text-xs font-semibold text-[#C5CAD3] bg-white/5 hover:bg-white/10 rounded-lg cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        disabled={submitting}
-                        onClick={() => handleSandboxHandsetDecision(true)}
-                        className="py-2.5 text-xs font-bold text-white bg-[#28A909] hover:bg-[#31C20D] rounded-lg cursor-pointer"
-                      >
-                        {submitting ? 'Confirming...' : 'Confirm Deposit'}
                       </button>
                     </div>
                   </div>

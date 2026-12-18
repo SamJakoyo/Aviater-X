@@ -1068,18 +1068,47 @@ function normalizeKenyanPhoneServerless(raw: string): string | null {
 }
 
 function getServerlessDarajaConfig() {
-  const consumerKey = (process.env['MPESA_CONSUMER_KEY'] || '').trim();
-  const consumerSecret = (process.env['MPESA_CONSUMER_SECRET'] || '').trim();
-  const shortcode = (process.env['MPESA_SHORTCODE'] || '174379').trim();
-  const partyB = (process.env['MPESA_PARTY_B'] || shortcode).trim();
-  const passkey = (process.env['MPESA_PASSKEY'] || '').trim();
+  const consumerKey = (
+    process.env['MPESA_CONSUMER_KEY'] ||
+    process.env['DARAJA_CONSUMER_KEY'] ||
+    ''
+  ).trim();
+  const consumerSecret = (
+    process.env['MPESA_CONSUMER_SECRET'] ||
+    process.env['DARAJA_CONSUMER_SECRET'] ||
+    ''
+  ).trim();
+  const shortcode = (
+    process.env['MPESA_SHORTCODE'] ||
+    process.env['MPESA_BUSINESS_SHORTCODE'] ||
+    process.env['MPESA_PAYBILL'] ||
+    process.env['DARAJA_SHORTCODE'] ||
+    ''
+  ).trim();
+  const partyB = (
+    process.env['MPESA_PARTY_B'] ||
+    process.env['MPESA_TILL_NUMBER'] ||
+    shortcode
+  ).trim();
+  const passkey = (
+    process.env['MPESA_PASSKEY'] ||
+    process.env['DARAJA_PASSKEY'] ||
+    ''
+  ).trim();
   const transactionType =
-    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline'
+    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline' ||
+    Boolean(process.env['MPESA_TILL_NUMBER'] && !process.env['MPESA_TRANSACTION_TYPE'])
       ? 'CustomerBuyGoodsOnline'
       : 'CustomerPayBillOnline';
   const isProd = (process.env['MPESA_ENV'] || '').trim().toLowerCase() === 'production';
   const baseUrl = isProd ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke';
-  const hasCreds = Boolean(consumerKey && consumerSecret && passkey);
+
+  const missing: string[] = [];
+  if (!consumerKey) missing.push('MPESA_CONSUMER_KEY');
+  if (!consumerSecret) missing.push('MPESA_CONSUMER_SECRET');
+  if (!shortcode) missing.push('MPESA_SHORTCODE');
+  if (!passkey) missing.push('MPESA_PASSKEY');
+
   return {
     consumerKey,
     consumerSecret,
@@ -1089,7 +1118,8 @@ function getServerlessDarajaConfig() {
     transactionType,
     isProd,
     baseUrl,
-    hasCreds,
+    hasCreds: missing.length === 0,
+    missing,
   };
 }
 
@@ -1379,6 +1409,14 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
       .slice(0, 64) || `STK-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
   const cfg = getServerlessDarajaConfig();
+  if (!cfg.hasCreds) {
+    res.status(503).json({
+      error: `Real M-PESA Daraja STK Push is not configured yet. Missing server environment variables: ${cfg.missing.join(', ')}. Add them in Vercel -> Project Settings -> Environment Variables (or AI Studio -> Settings -> Secrets) and redeploy.`,
+      missingConfig: cfg.missing,
+    });
+    return;
+  }
+
   const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || process.env['VERCEL_URL'] || '')
     .split(',')[0]
     .trim();
@@ -1386,33 +1424,25 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     (process.env['APP_URL'] || '').trim() ||
     (reqHost ? `https://${reqHost.replace(/^https?:\/\//, '')}` : 'https://localhost');
 
-  const environment: 'SANDBOX' | 'PRODUCTION' = cfg.hasCreds && cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
-  let checkoutRequestId = `ws_CO_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  let merchantRequestId = `MR_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
-  let customerMessage = 'Enter your M-PESA PIN below to confirm your deposit.';
-  let darajaSent = false;
+  const environment: 'SANDBOX' | 'PRODUCTION' = cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
+  let checkoutRequestId: string;
+  let merchantRequestId: string;
+  let customerMessage: string;
 
-  if (cfg.hasCreds) {
-    try {
-      const darajaRes = await sendServerlessDarajaStkPush({
-        phone: normalizedPhone,
-        amountKes,
-        accountRef: `AVX-${identity.uid.slice(0, 6).toUpperCase()}`,
-        originUrl,
-      });
-      checkoutRequestId = darajaRes.CheckoutRequestID;
-      merchantRequestId = darajaRes.MerchantRequestID;
-      customerMessage = darajaRes.CustomerMessage;
-      darajaSent = true;
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to send Safaricom M-PESA STK Push.';
-      if (cfg.isProd) {
-        res.status(502).json({ error: msg });
-        return;
-      }
-      // In sandbox mode, fall through gracefully if Daraja sandbox is temporarily unreachable
-      console.error('Vercel Daraja sandbox STK call fell back:', msg);
-    }
+  try {
+    const darajaRes = await sendServerlessDarajaStkPush({
+      phone: normalizedPhone,
+      amountKes,
+      accountRef: `AVX-${identity.uid.slice(0, 6).toUpperCase()}`,
+      originUrl,
+    });
+    checkoutRequestId = darajaRes.CheckoutRequestID;
+    merchantRequestId = darajaRes.MerchantRequestID;
+    customerMessage = darajaRes.CustomerMessage;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Safaricom Daraja STK Push request failed.';
+    res.status(502).json({ error: msg });
+    return;
   }
 
   // Persist PENDING deposit in Supabase when service role is configured
@@ -1429,7 +1459,7 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
           checkout_request_id: checkoutRequestId,
           merchant_request_id: merchantRequestId,
           status: 'PENDING',
-          result_desc: darajaSent ? 'STK Push sent to handset.' : 'Awaiting sandbox confirmation.',
+          result_desc: 'STK Push sent to handset.',
         })
         .then(() => undefined, () => undefined);
     }
@@ -1459,10 +1489,8 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
       createdAt: new Date().toISOString(),
     },
     mode: environment,
-    darajaSent,
+    darajaSent: true,
     statusToken: signMpesaPayload(basePayload),
-    sandboxConfirmSignature: !darajaSent ? signMpesaPayload({ ...basePayload, resultCode: 0 }) : undefined,
-    sandboxCancelSignature: !darajaSent ? signMpesaPayload({ ...basePayload, resultCode: 1032 }) : undefined,
     customerMessage,
   });
 });

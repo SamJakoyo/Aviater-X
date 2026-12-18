@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
-  complianceSettings,
   notifications,
   paymentTransactions,
   users,
@@ -46,18 +45,47 @@ export function verifySandboxCallbackSignature(
 }
 
 function getDarajaConfig() {
-  const consumerKey = (process.env['MPESA_CONSUMER_KEY'] || '').trim();
-  const consumerSecret = (process.env['MPESA_CONSUMER_SECRET'] || '').trim();
-  const shortcode = (process.env['MPESA_SHORTCODE'] || '174379').trim();
-  const partyB = (process.env['MPESA_PARTY_B'] || shortcode).trim();
-  const passkey = (process.env['MPESA_PASSKEY'] || '').trim();
+  const consumerKey = (
+    process.env['MPESA_CONSUMER_KEY'] ||
+    process.env['DARAJA_CONSUMER_KEY'] ||
+    ''
+  ).trim();
+  const consumerSecret = (
+    process.env['MPESA_CONSUMER_SECRET'] ||
+    process.env['DARAJA_CONSUMER_SECRET'] ||
+    ''
+  ).trim();
+  const shortcode = (
+    process.env['MPESA_SHORTCODE'] ||
+    process.env['MPESA_BUSINESS_SHORTCODE'] ||
+    process.env['MPESA_PAYBILL'] ||
+    process.env['DARAJA_SHORTCODE'] ||
+    ''
+  ).trim();
+  const partyB = (
+    process.env['MPESA_PARTY_B'] ||
+    process.env['MPESA_TILL_NUMBER'] ||
+    shortcode
+  ).trim();
+  const passkey = (
+    process.env['MPESA_PASSKEY'] ||
+    process.env['DARAJA_PASSKEY'] ||
+    ''
+  ).trim();
   const transactionType =
-    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline'
+    process.env['MPESA_TRANSACTION_TYPE'] === 'CustomerBuyGoodsOnline' ||
+    Boolean(process.env['MPESA_TILL_NUMBER'] && !process.env['MPESA_TRANSACTION_TYPE'])
       ? 'CustomerBuyGoodsOnline'
       : 'CustomerPayBillOnline';
   const isProd = (process.env['MPESA_ENV'] || '').trim().toLowerCase() === 'production';
   const baseUrl = isProd ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke';
-  const hasCreds = Boolean(consumerKey && consumerSecret && passkey);
+
+  const missing: string[] = [];
+  if (!consumerKey) missing.push('MPESA_CONSUMER_KEY');
+  if (!consumerSecret) missing.push('MPESA_CONSUMER_SECRET');
+  if (!shortcode) missing.push('MPESA_SHORTCODE');
+  if (!passkey) missing.push('MPESA_PASSKEY');
+
   return {
     consumerKey,
     consumerSecret,
@@ -67,7 +95,8 @@ function getDarajaConfig() {
     transactionType,
     isProd,
     baseUrl,
-    hasCreds,
+    hasCreds: missing.length === 0,
+    missing,
   };
 }
 
@@ -82,7 +111,9 @@ async function fetchDarajaAccessToken(): Promise<string> {
     },
   );
   if (!authTokenRes.ok) {
-    throw new Error(`Safaricom Daraja OAuth failed (HTTP ${authTokenRes.status}). Check MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET.`);
+    throw new Error(
+      `Safaricom Daraja OAuth failed (HTTP ${authTokenRes.status}). Check MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET, and MPESA_ENV (${cfg.isProd ? 'production' : 'sandbox'}).`,
+    );
   }
   const tokenJson = (await authTokenRes.json()) as { access_token?: string };
   if (!tokenJson.access_token) {
@@ -109,12 +140,21 @@ async function initiateRealDarajaStkPush(params: {
   originUrl?: string;
 }): Promise<{ CheckoutRequestID: string; MerchantRequestID: string; CustomerMessage: string }> {
   const cfg = getDarajaConfig();
-  const baseCallbackOrigin =
-    (process.env['APP_URL'] || params.originUrl || 'http://localhost:3000').replace(/\/$/, '');
+  const baseCallbackOrigin = (
+    process.env['APP_URL'] ||
+    params.originUrl ||
+    'https://localhost'
+  ).replace(/\/$/, '');
   const callbackSecret = (process.env['MPESA_CALLBACK_SECRET'] || '').trim();
   const callbackUrl =
     (process.env['MPESA_CALLBACK_URL'] || '').trim() ||
     `${baseCallbackOrigin}/api/payments/mpesa/callback${callbackSecret ? `?token=${encodeURIComponent(callbackSecret)}` : ''}`;
+
+  if (!callbackUrl.startsWith('https://')) {
+    throw new Error(
+      'Safaricom Daraja requires a public HTTPS callback URL. Set MPESA_CALLBACK_URL (or APP_URL) to your HTTPS domain.',
+    );
+  }
 
   const accessToken = await fetchDarajaAccessToken();
   const { timestamp, password } = buildDarajaTimestampAndPassword(cfg.shortcode, cfg.passkey);
@@ -244,67 +284,35 @@ export async function createMpesaStkPush(params: {
     .where(eq(paymentTransactions.idempotencyKey, params.idempotencyKey));
   if (existing.length > 0) {
     const tx = existing[0];
-    const darajaSent = tx.environment === 'PRODUCTION' || getDarajaConfig().hasCreds;
     return {
       transaction: tx,
       mode: tx.environment,
-      darajaSent,
-      sandboxConfirmSignature:
-        !darajaSent && tx.status === 'PENDING'
-          ? signSandboxCallback(tx.checkoutRequestId, 0)
-          : undefined,
-      sandboxCancelSignature:
-        !darajaSent && tx.status === 'PENDING'
-          ? signSandboxCallback(tx.checkoutRequestId, 1032)
-          : undefined,
+      darajaSent: true,
       customerMessage:
         tx.status === 'PENDING'
-          ? 'STK Push already initiated. Check your M-PESA handset prompt.'
+          ? 'M-PESA STK Push already sent. Check your phone to enter your M-PESA PIN.'
           : `Transaction already finalized (${tx.status}).`,
     };
   }
 
-  const [compliance] = await db
-    .select()
-    .from(complianceSettings)
-    .where(eq(complianceSettings.key, 'global'));
-
   const cfg = getDarajaConfig();
-  const canUseProd = Boolean(
-    cfg.hasCreds &&
-      cfg.isProd &&
-      (compliance?.mpesaProductionEnabled ?? true) &&
-      (compliance?.realMoneyEnabled ?? true),
-  );
-
-  const environment: 'SANDBOX' | 'PRODUCTION' = canUseProd ? 'PRODUCTION' : 'SANDBOX';
-  let checkoutRequestId = `ws_CO_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  let merchantRequestId = `MR_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
-  let customerMessage =
-    'Enter your M-PESA PIN below to confirm your sandbox deposit.';
-  let darajaSent = false;
-
-  if (cfg.hasCreds) {
-    try {
-      const darajaRes = await initiateRealDarajaStkPush({
-        phone: normalizedPhone,
-        amountKes: amount,
-        accountRef: `AVX-${params.userId}`,
-        originUrl: params.originUrl,
-      });
-      checkoutRequestId = darajaRes.CheckoutRequestID;
-      merchantRequestId = darajaRes.MerchantRequestID;
-      customerMessage = darajaRes.CustomerMessage;
-      darajaSent = true;
-    } catch (err) {
-      if (cfg.isProd) {
-        throw err instanceof Error
-          ? err
-          : new Error('Unable to send Safaricom M-PESA STK Push. Verify Daraja credentials.');
-      }
-      console.error('Daraja Sandbox API call fell back to local sandbox simulator:', err);
-    }
+  if (!cfg.hasCreds) {
+    throw new Error(
+      `Real M-PESA Daraja STK Push is not configured yet. Missing server environment variables: ${cfg.missing.join(', ')}. Add your Safaricom Daraja credentials in Settings -> Secrets / Vercel Environment Variables.`,
+    );
   }
+
+  const environment: 'SANDBOX' | 'PRODUCTION' = cfg.isProd ? 'PRODUCTION' : 'SANDBOX';
+  const darajaRes = await initiateRealDarajaStkPush({
+    phone: normalizedPhone,
+    amountKes: amount,
+    accountRef: `AVX-${params.userId}`,
+    originUrl: params.originUrl,
+  });
+
+  const checkoutRequestId = darajaRes.CheckoutRequestID;
+  const merchantRequestId = darajaRes.MerchantRequestID;
+  const customerMessage = darajaRes.CustomerMessage;
 
   const [tx] = await db
     .insert(paymentTransactions)
@@ -336,15 +344,13 @@ export async function createMpesaStkPush(params: {
     action: 'MPESA_STK_PUSH_INITIATED',
     targetType: 'payment_transactions',
     targetId: String(tx.id),
-    details: { amountKes: amount, phone: normalizedPhone, environment, darajaSent, checkoutRequestId },
+    details: { amountKes: amount, phone: normalizedPhone, environment, darajaSent: true, checkoutRequestId },
   });
 
   return {
     transaction: tx,
     mode: environment,
-    darajaSent,
-    sandboxConfirmSignature: !darajaSent ? signSandboxCallback(checkoutRequestId, 0) : undefined,
-    sandboxCancelSignature: !darajaSent ? signSandboxCallback(checkoutRequestId, 1032) : undefined,
+    darajaSent: true,
     customerMessage,
   };
 }
