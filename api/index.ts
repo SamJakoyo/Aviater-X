@@ -250,9 +250,19 @@ async function ensurePgTables(): Promise<Pool | null> {
         lastPgErrorMessage = null;
         return true;
       } catch (err: unknown) {
-        lastPgErrorMessage = err instanceof Error ? err.message.slice(0, 160) : 'Connection failed';
-        pgSchemaReadyPromise = null;
-        return false;
+        // If a least-privilege DB role lacks CREATE privilege on schema public
+        // but tables were already created via neon/schema.sql, verify read access.
+        try {
+          await pool.query('SELECT 1 FROM avx_users LIMIT 1');
+          await pool.query('SELECT 1 FROM avx_mpesa_deposits LIMIT 1');
+          await pool.query('SELECT 1 FROM avx_withdrawals LIMIT 1');
+          lastPgErrorMessage = null;
+          return true;
+        } catch {
+          lastPgErrorMessage = err instanceof Error ? err.message.slice(0, 160) : 'Connection failed';
+          pgSchemaReadyPromise = null;
+          return false;
+        }
       }
     })();
   }
