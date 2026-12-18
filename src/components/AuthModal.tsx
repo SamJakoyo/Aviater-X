@@ -1,6 +1,11 @@
 import { useState } from 'react';
-import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, Eye, EyeOff } from 'lucide-react';
-import { loginWithEmail, registerWithEmail } from '../lib/firebase.ts';
+import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
+import {
+  loginWithEmail,
+  registerWithEmail,
+  requestPasswordReset,
+  resendConfirmationEmail,
+} from '../lib/firebase.ts';
 import type { UserProfile } from '../types.ts';
 
 interface AuthModalProps {
@@ -10,25 +15,60 @@ interface AuthModalProps {
 }
 
 export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const needsEmailConfirmation = Boolean(
+    error && error.toLowerCase().includes('email not confirmed'),
+  );
+
+  const handleResendConfirmation = async () => {
+    setError(null);
+    setInfo(null);
+    setResending(true);
+    try {
+      const msg = await resendConfirmationEmail(email);
+      setInfo(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to resend confirmation email.');
+    } finally {
+      setResending(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfo(null);
     const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setError('Enter a valid email address.');
       return;
     }
+
+    if (mode === 'reset') {
+      setLoading(true);
+      try {
+        const msg = await requestPasswordReset(trimmedEmail);
+        setInfo(msg);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Unable to send reset email.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
       return;
@@ -68,7 +108,11 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               AVIATOR<span className="text-[#F12E3B] ml-0.5">X</span>
             </h2>
             <p className="text-xs text-[#9299A6] mt-0.5">
-              {mode === 'login' ? 'Sign in to your player account' : 'Create your player account'}
+              {mode === 'login'
+                ? 'Sign in to your player account'
+                : mode === 'register'
+                  ? 'Create your player account'
+                  : 'Reset your account password'}
             </p>
           </div>
           <button
@@ -89,9 +133,12 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               onClick={() => {
                 setMode('login');
                 setError(null);
+                setInfo(null);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                mode === 'login' ? 'bg-[#F12E3B] text-white' : 'text-[#9299A6] hover:text-white'
+                mode === 'login' || mode === 'reset'
+                  ? 'bg-[#F12E3B] text-white'
+                  : 'text-[#9299A6] hover:text-white'
               }`}
             >
               Sign In
@@ -101,6 +148,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               onClick={() => {
                 setMode('register');
                 setError(null);
+                setInfo(null);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 mode === 'register' ? 'bg-[#F12E3B] text-white' : 'text-[#9299A6] hover:text-white'
@@ -111,9 +159,28 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
           </div>
 
           {error && (
-            <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-[#F12E3B] shrink-0 mt-0.5" />
-              <span>{error}</span>
+            <div className="p-3 rounded-lg bg-[#F12E3B]/15 border border-[#F12E3B]/40 text-xs text-white space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-[#F12E3B] shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {needsEmailConfirmation && (
+                <button
+                  type="button"
+                  disabled={resending}
+                  onClick={handleResendConfirmation}
+                  className="text-xs font-semibold text-[#F12E3B] underline hover:text-white cursor-pointer"
+                >
+                  {resending ? 'Sending...' : 'Resend confirmation email'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {info && (
+            <div className="p-3 rounded-lg bg-[#16A34A]/15 border border-[#16A34A]/40 text-xs text-white flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#28A909] shrink-0 mt-0.5" />
+              <span>{info}</span>
             </div>
           )}
 
@@ -160,6 +227,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@example.com"
@@ -168,29 +236,47 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[#C5CAD3] mb-1">Password</label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-[#9299A6] absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 6 characters"
-                  className="w-full pl-9 pr-10 py-2.5 bg-[#080A10] border border-white/15 rounded-lg text-sm text-white focus:outline-none focus:border-[#F12E3B]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#9299A6] hover:text-white cursor-pointer"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+            {mode !== 'reset' && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-[#C5CAD3]">Password</label>
+                  {mode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('reset');
+                        setError(null);
+                        setInfo(null);
+                      }}
+                      className="text-[11px] text-[#9299A6] hover:text-white underline cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[#9299A6] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    className="w-full pl-9 pr-10 py-2.5 bg-[#080A10] border border-white/15 rounded-lg text-sm text-white focus:outline-none focus:border-[#F12E3B]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#9299A6] hover:text-white cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
             <button
               type="submit"
@@ -198,8 +284,15 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
               className="w-full py-3 rounded-lg bg-gradient-to-r from-[#F12E3B] to-[#C81928] hover:brightness-110 disabled:opacity-60 text-white text-sm font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{mode === 'login' ? 'Sign In' : 'Create Account'}</span>
+              <span>
+                {mode === 'login'
+                  ? 'Sign In'
+                  : mode === 'register'
+                    ? 'Create Account'
+                    : 'Send Password Reset Link'}
+              </span>
             </button>
+
             <p className="text-center text-xs text-[#9299A6]">
               {mode === 'login' ? (
                 <>
@@ -209,6 +302,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                     onClick={() => {
                       setMode('register');
                       setError(null);
+                      setInfo(null);
                     }}
                     className="text-white underline hover:text-[#F12E3B] cursor-pointer"
                   >
@@ -223,6 +317,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                     onClick={() => {
                       setMode('login');
                       setError(null);
+                      setInfo(null);
                     }}
                     className="text-white underline hover:text-[#F12E3B] cursor-pointer"
                   >

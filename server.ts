@@ -244,22 +244,28 @@ async function startServer() {
         return;
       }
 
-      const existing = await db.select().from(users).where(eq(users.email, email));
+      const existing = await db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${email}`);
       const hashed = hashPassword(password);
 
       if (existing.length > 0) {
-        const u = existing[0];
-        if (u.passwordHash) {
+        const withPassword = existing.find((row) => Boolean(row.passwordHash));
+        if (withPassword) {
           res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
           return;
         }
+        const u = existing[0];
         // Existing Google-created account setting a password for the first time
         const [updated] = await db
           .update(users)
           .set({
+            email,
             passwordHash: hashed,
             displayName: displayName || u.displayName,
             phone: phone || u.phone,
+            role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : u.role,
             lastLoginAt: new Date(),
           })
           .where(eq(users.id, u.id))
@@ -277,7 +283,7 @@ async function startServer() {
       }
 
       const uid = `local_${crypto.randomBytes(12).toString('hex')}`;
-      const isInitialAdmin = email === 'samjakoyo26@gmail.com';
+      const isInitialAdmin = email === OWNER_ADMIN_EMAIL;
       const [created] = await db
         .insert(users)
         .values({
@@ -327,23 +333,31 @@ async function startServer() {
         return;
       }
 
-      const [found] = await db.select().from(users).where(eq(users.email, email));
-      if (!found) {
+      const matches = await db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${email}`);
+
+      if (matches.length === 0) {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
-      if (!found.passwordHash) {
+
+      const withHashes = matches.filter((row) => Boolean(row.passwordHash));
+      if (withHashes.length === 0) {
         res.status(401).json({
           error: 'No password is set for this email yet. Switch to Create Account to set your password.',
         });
         return;
       }
-      if (!verifyPassword(password, found.passwordHash)) {
+
+      const verifiedRow = withHashes.find((row) => verifyPassword(password, row.passwordHash!));
+      if (!verifiedRow) {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
 
-      if (found.status === 'SUSPENDED') {
+      if (verifiedRow.status === 'SUSPENDED') {
         res.status(403).json({ error: 'This account is suspended. Contact support for assistance.' });
         return;
       }
@@ -351,10 +365,11 @@ async function startServer() {
       const [updated] = await db
         .update(users)
         .set({
-          role: email === 'samjakoyo26@gmail.com' ? 'SUPER_ADMIN' : found.role,
+          email,
+          role: email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : verifiedRow.role,
           lastLoginAt: new Date(),
         })
-        .where(eq(users.id, found.id))
+        .where(eq(users.id, verifiedRow.id))
         .returning();
 
       const token = signSessionToken({
@@ -369,6 +384,34 @@ async function startServer() {
     } catch (error) {
       console.error('POST /api/auth/login error:', error);
       res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+    }
+  });
+
+  // Exchange a verified Firebase ID token for a server session cookie + synced PostgreSQL profile
+  app.post('/api/auth/firebase-login', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const synced = await getOrCreateUser({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+        avatarUrl: req.user!.picture,
+      });
+      if (synced.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'This account is suspended. Contact support for assistance.' });
+        return;
+      }
+      const token = signSessionToken({
+        uid: synced.uid,
+        email: synced.email,
+        name: synced.displayName,
+        picture: synced.avatarUrl || undefined,
+      });
+      setSessionCookie(res, token);
+      res.json({ token, user: sanitizeUser(synced) });
+    } catch (error) {
+      console.error('POST /api/auth/firebase-login error:', error);
+      res.status(500).json({ error: 'Unable to sync verified account right now.' });
     }
   });
 
@@ -1802,6 +1845,124 @@ async function startServer() {
     } catch (error) {
       console.error('PATCH /api/admin/support/:id error:', error);
       res.status(500).json({ error: 'Unable to update support ticket.' });
+    }
+  });
+
+  // =========================================================================
+  // WEBSITE ANALYTICS BEACON & ADMIN LIVE DIAGNOSTICS
+  // =========================================================================
+  const ALLOWED_ANALYTICS_VIEWS = new Set([
+    'home',
+    'dashboard',
+    'aviator',
+    'ai',
+    'history',
+    'promotions',
+    'referrals',
+    'profile',
+    'support',
+    'admin',
+  ]);
+  const ALLOWED_DEVICES = new Set(['desktop', 'tablet', 'mobile']);
+  const pageViewEvents: {
+    view: string;
+    device: string;
+    sessionId: string;
+    timestamp: string;
+  }[] = [];
+
+  app.post('/api/analytics/pageview', (req, res) => {
+    const view = String(req.body?.view || '').trim().toLowerCase();
+    const device = String(req.body?.device || 'desktop').trim().toLowerCase();
+    const sessionId = String(req.body?.sessionId || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 32);
+
+    if (!ALLOWED_ANALYTICS_VIEWS.has(view)) {
+      res.status(400).json({ error: 'Invalid view.' });
+      return;
+    }
+
+    pageViewEvents.unshift({
+      view,
+      device: ALLOWED_DEVICES.has(device) ? device : 'desktop',
+      sessionId: sessionId || 'anon',
+      timestamp: new Date().toISOString(),
+    });
+    if (pageViewEvents.length > 500) {
+      pageViewEvents.length = 500;
+    }
+    res.status(204).end();
+  });
+
+  app.get('/api/admin/diagnostics', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const admin = await resolveAdminUser(req);
+      if (!admin) {
+        res.status(403).json({ error: 'Administrator authorization required.' });
+        return;
+      }
+
+      let dbOk = false;
+      let dbLatencyMs = 0;
+      let dbDetail = 'Connected';
+      const dbStart = Date.now();
+      try {
+        await db.execute(sql`SELECT 1`);
+        dbLatencyMs = Date.now() - dbStart;
+        dbOk = true;
+      } catch {
+        dbLatencyMs = Date.now() - dbStart;
+        dbOk = false;
+        dbDetail = 'Database probe failed';
+      }
+
+      const mem = process.memoryUsage();
+      const viewCounts: Record<string, number> = {};
+      const deviceCounts: Record<string, number> = { desktop: 0, tablet: 0, mobile: 0 };
+      const uniqueSessions = new Set<string>();
+      for (const ev of pageViewEvents) {
+        viewCounts[ev.view] = (viewCounts[ev.view] || 0) + 1;
+        deviceCounts[ev.device] = (deviceCounts[ev.device] || 0) + 1;
+        uniqueSessions.add(ev.sessionId);
+      }
+
+      const snap = aviatorEngine.getSnapshot();
+      res.json({
+        timestamp: new Date().toISOString(),
+        server: {
+          status: 'OPERATIONAL',
+          nodeVersion: process.version,
+          uptimeSeconds: Math.round(process.uptime()),
+          memoryRssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+          heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+          envMode: process.env['NODE_ENV'] || 'development',
+        },
+        database: {
+          ok: dbOk,
+          latencyMs: dbLatencyMs,
+          detail: dbDetail,
+        },
+        services: {
+          geminiConfigured: Boolean(process.env['GEMINI_API_KEY']),
+          mpesaConfigured: Boolean(
+            process.env['MPESA_CONSUMER_KEY'] && process.env['MPESA_CONSUMER_SECRET'],
+          ),
+          wsClients: snap.connectedClients,
+          aviatorPhase: snap.phase,
+          aviatorRound: snap.roundNumber,
+        },
+        traffic: {
+          totalPageViews: pageViewEvents.length,
+          uniqueSessions: uniqueSessions.size,
+          viewCounts,
+          deviceCounts,
+          recentEvents: pageViewEvents.slice(0, 30),
+        },
+      });
+    } catch (error) {
+      console.error('GET /api/admin/diagnostics error:', error);
+      res.status(500).json({ error: 'Unable to run server diagnostics.' });
     }
   });
 

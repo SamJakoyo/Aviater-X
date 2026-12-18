@@ -1,16 +1,13 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
 import {
-  ArrowRight,
-  BrainCircuit,
   ChevronDown,
   Gift,
-  LayoutDashboard,
-  Play,
+  LogIn,
   ShieldCheck,
   Smartphone,
+  Wallet,
 } from 'lucide-react';
-import DashboardView from './DashboardView.tsx';
 import type {
   AnalyticsSummary,
   AviatorSnapshot,
@@ -37,28 +34,21 @@ interface LandingPageProps {
 }
 
 const REFERENCE_ARTWORK = '/assets/aistudio/WhatsApp_Image_2026-12-16_at_2.10.23_PM_e6543c83.jpeg';
-const HERO_IMG_AVIATOR = '/src/assets/images/aviator_flagship_banner_1797418520457.jpg';
-const IMG_AI_RADAR = '/src/assets/images/ai_flight_radar_1797418513940.jpg';
 
 export default function LandingPage({
   analytics,
   compliance,
   faqs,
-  aviator,
   user,
-  bets,
-  notifications,
-  guestDemoBalance,
   onNavigate,
   onOpenDeposit,
-  onOpenWithdraw,
   onSignIn,
 }: LandingPageProps) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   return (
     <div className="min-h-screen bg-[#070912] text-white overflow-x-hidden">
-      {/* 1. HERO SECTION — HERO ARTWORK ONLY */}
+      {/* 1. HERO SECTION */}
       <section className="relative w-full overflow-hidden border-b border-white/10 bg-[#070912]">
         <div
           className="absolute inset-0 pointer-events-none"
@@ -94,13 +84,13 @@ export default function LandingPage({
           <div className="absolute inset-y-0 left-0 w-full lg:w-[58%] bg-gradient-to-r from-[#070912] via-[#070912]/85 to-transparent" />
         </div>
 
-        {/* Hero Copy + Overlapping Aviator & Odd Analyzer Strip */}
-        <div className="relative z-10 max-w-[1440px] mx-auto px-4 sm:px-6 pt-12 sm:pt-16 pb-10 sm:pb-12 flex flex-col justify-between min-h-[600px] lg:min-h-[640px]">
+        {/* Hero Copy + Deposit Highlight */}
+        <div className="relative z-10 max-w-[1440px] mx-auto px-4 sm:px-6 pt-12 sm:pt-16 pb-12 sm:pb-16 flex flex-col lg:flex-row lg:items-end justify-between gap-10 min-h-[540px] lg:min-h-[600px]">
           <motion.div
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-            className="max-w-xl space-y-4 my-auto pb-8"
+            className="max-w-xl space-y-4 my-auto"
           >
             <div className="space-y-1">
               <h1
@@ -123,170 +113,82 @@ export default function LandingPage({
             </div>
 
             <p className="text-sm sm:text-base text-[#C5CAD3] max-w-md leading-relaxed">
-              Play real-time Aviator backed by the live Aviator Odd Analyzer to track streaks, volatility, and next-round odd estimates.
+              Sign in to your account for instant M-PESA deposits, provably fair flight telemetry, and full member access.
             </p>
 
             <div className="flex flex-wrap items-center gap-3.5 pt-2">
-              <button
-                type="button"
-                onClick={() => onNavigate('aviator')}
-                className="px-6 py-3 rounded-lg bg-gradient-to-r from-[#E51E2E] via-[#F12E3B] to-[#C81625] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_28px_rgba(241,46,59,0.5)] border border-[#FF6B75]/40 transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <span>PLAY AVIATOR</span>
-                <Play className="w-3.5 h-3.5 fill-current" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigate('ai')}
-                className="px-6 py-3 rounded-lg bg-[#111524]/85 hover:bg-[#1A2036] border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <BrainCircuit className="w-4 h-4 text-[#38BDF8]" />
-                <span>AVIATOR ANALYZER</span>
-              </button>
+              {user ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenDeposit}
+                    className="px-6 py-3 rounded-lg bg-gradient-to-r from-[#28A909] to-[#1D8406] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_24px_rgba(40,169,9,0.4)] transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Wallet className="w-4 h-4" />
+                    <span>DEPOSIT VIA M-PESA</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('profile')}
+                    className="px-6 py-3 rounded-lg bg-[#111524]/85 hover:bg-[#1A2036] border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wider uppercase transition-colors flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>PROFILE &amp; WALLET</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  className="px-7 py-3.5 rounded-lg bg-gradient-to-r from-[#E51E2E] via-[#F12E3B] to-[#C81625] hover:brightness-110 text-white text-xs sm:text-sm font-bold tracking-wider uppercase shadow-[0_0_28px_rgba(241,46,59,0.5)] border border-[#FF6B75]/40 transition-all flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LogIn className="w-4 h-4" />
+                  <span>SIGN IN / CREATE ACCOUNT</span>
+                </button>
+              )}
             </div>
           </motion.div>
 
-          {/* BOTTOM HERO FEATURE CARDS — AVIATOR + ANALYZER + DASHBOARD + DEPOSIT */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-4 items-end pt-4">
-            {/* Card 1: Aviator */}
-            <button
-              type="button"
-              onClick={() => onNavigate('aviator')}
-              className="lg:col-span-3 group relative h-[162px] rounded-xl overflow-hidden bg-[#140B12] border border-[#F12E3B]/55 shadow-[0_8px_28px_rgba(241,46,59,0.22)] text-center transition-transform hover:-translate-y-1 cursor-pointer"
-            >
-              <img
-                src={HERO_IMG_AVIATOR}
-                alt="Aviator Live Flight Arena"
-                referrerPolicy="no-referrer"
-                className="absolute inset-0 w-full h-full object-cover opacity-85 group-hover:scale-105 transition-transform duration-500"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#090A12] via-[#090A12]/35 to-transparent" />
-              <div className="relative z-10 h-full p-4 flex flex-col justify-end">
-                <div className="font-display font-bold text-lg text-white leading-tight">
-                  Aviator
-                </div>
-                <div className="text-xs text-[#C5CAD3] mt-0.5">Fly Higher · Live Rounds</div>
-              </div>
-            </button>
-
-            {/* Card 2: Aviator Odd Analyzer */}
-            <button
-              type="button"
-              onClick={() => onNavigate('ai')}
-              className="lg:col-span-3 group relative h-[162px] rounded-xl overflow-hidden bg-[#0A1828] border border-[#38BDF8]/55 shadow-[0_8px_28px_rgba(56,189,248,0.22)] text-center transition-transform hover:-translate-y-1 cursor-pointer"
-            >
-              <img
-                src={IMG_AI_RADAR}
-                alt="Aviator Odd Analyzer Predict Next Odd"
-                referrerPolicy="no-referrer"
-                className="absolute inset-0 w-full h-full object-cover opacity-85 group-hover:scale-105 transition-transform duration-500"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#090A12] via-[#090A12]/35 to-transparent" />
-              <div className="relative z-10 h-full p-4 flex flex-col justify-end">
-                <div className="font-display font-bold text-lg text-white leading-tight">
-                  Aviator Analyzer
-                </div>
-                <div className="text-xs text-[#C5CAD3] mt-0.5">Predict Next Odd · AI Signals</div>
-              </div>
-            </button>
-
-            {/* Card 3: Player Dashboard */}
-            <button
-              type="button"
-              onClick={() => onNavigate('dashboard')}
-              className="lg:col-span-3 group relative h-[162px] rounded-xl overflow-hidden bg-gradient-to-br from-[#141A30] via-[#0E1324] to-[#090C18] border border-white/20 shadow-[0_8px_28px_rgba(0,0,0,0.45)] text-center transition-transform hover:-translate-y-1 cursor-pointer"
-            >
-              <div className="relative z-10 h-full p-4 flex flex-col items-center justify-center gap-2">
-                <div className="w-12 h-12 rounded-xl bg-[#F12E3B]/15 border border-[#F12E3B]/40 flex items-center justify-center text-[#F12E3B]">
-                  <LayoutDashboard className="w-6 h-6" />
-                </div>
-                <div className="font-display font-bold text-lg text-white leading-tight">
-                  Player Dashboard
-                </div>
-                <div className="text-xs text-[#C5CAD3]">Live Stats · Win Rate · Telemetry</div>
-              </div>
-            </button>
-
-            {/* Card 4: Elevated Deposit Card */}
+          {/* Elevated M-PESA First Deposit Bonus Card */}
+          <div
+            onClick={user ? onOpenDeposit : onSignIn}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                if (user) onOpenDeposit();
+                else onSignIn();
+              }
+            }}
+            className="w-full sm:w-80 relative rounded-2xl overflow-hidden p-6 bg-gradient-to-b from-[#1B1225] via-[#130D1B] to-[#0E0A14] border border-[#F59E0B]/45 shadow-[0_0_36px_rgba(241,46,59,0.25)] text-center flex flex-col items-center justify-center min-h-[208px] hover:border-[#F59E0B]/80 transition-all hover:-translate-y-1 cursor-pointer shrink-0"
+          >
             <div
-              onClick={onOpenDeposit}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onOpenDeposit();
+              className="absolute -top-10 inset-x-0 h-28 pointer-events-none"
+              style={{
+                background:
+                  'radial-gradient(circle at 50% 40%, rgba(245,158,11,0.32), rgba(241,46,59,0.18), transparent 72%)',
               }}
-              className="lg:col-span-3 relative rounded-2xl overflow-hidden p-4 bg-gradient-to-b from-[#1B1225] via-[#130D1B] to-[#0E0A14] border border-[#F59E0B]/45 shadow-[0_0_36px_rgba(241,46,59,0.25)] text-center flex flex-col items-center justify-center min-h-[196px] hover:border-[#F59E0B]/80 transition-all hover:-translate-y-1 cursor-pointer"
-            >
-              <div
-                className="absolute -top-10 inset-x-0 h-28 pointer-events-none"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 40%, rgba(245,158,11,0.32), rgba(241,46,59,0.18), transparent 72%)',
-                }}
-              />
-              <div className="relative z-10 flex flex-col items-center">
-                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[#F12E3B] to-[#991B1B] border border-[#FBBF24]/60 shadow-[0_0_24px_rgba(245,158,11,0.45)] flex items-center justify-center mb-2">
-                  <Gift className="w-6 h-6 text-[#FDE68A]" />
-                </div>
-                <div className="text-[11px] font-bold tracking-[0.14em] uppercase text-[#E2E6EE]">
-                  FIRST DEPOSIT BONUS
-                </div>
-                <div className="font-display font-black text-4xl sm:text-5xl bg-gradient-to-b from-[#FEF08A] via-[#F59E0B] to-[#D97706] bg-clip-text text-transparent leading-none my-1 tabular-nums">
-                  50%
-                </div>
-                <div className="text-xs font-semibold text-white">Deposit via M-PESA</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* 2. EMBEDDED PLAYER DASHBOARD SHOWCASE */}
-      <section className="relative py-12 sm:py-16 border-b border-white/10 bg-[#080B14]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-            <div>
-              <div className="text-xs font-semibold tracking-[0.16em] uppercase text-[#F12E3B]">
-                Live Command Interface
-              </div>
-              <h2 className="font-display font-bold text-2xl sm:text-3xl text-white mt-1">
-                Player Dashboard &amp; Live Aviator Telemetry
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('dashboard')}
-              className="px-4 py-2 rounded-lg bg-[#141720] hover:bg-[#1E2335] border border-white/15 text-xs font-semibold text-white inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LayoutDashboard className="w-4 h-4 text-[#F12E3B]" />
-              <span>Open Full Dashboard</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="rounded-2xl overflow-hidden border border-[#F12E3B]/25 shadow-[0_24px_80px_rgba(0,0,0,0.65)] bg-[#0A0D18]">
-            <DashboardView
-              user={user}
-              aviator={aviator}
-              bets={bets}
-              notifications={notifications}
-              analytics={analytics}
-              guestDemoBalance={guestDemoBalance}
-              onNavigate={(v) => onNavigate(v)}
-              onOpenDeposit={onOpenDeposit}
-              onOpenWithdraw={onOpenWithdraw}
-              onSignIn={onSignIn}
             />
+            <div className="relative z-10 flex flex-col items-center">
+              <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[#F12E3B] to-[#991B1B] border border-[#FBBF24]/60 shadow-[0_0_24px_rgba(245,158,11,0.45)] flex items-center justify-center mb-2">
+                <Gift className="w-6 h-6 text-[#FDE68A]" />
+              </div>
+              <div className="text-[11px] font-bold tracking-[0.14em] uppercase text-[#E2E6EE]">
+                FIRST DEPOSIT BONUS
+              </div>
+              <div className="font-display font-black text-4xl sm:text-5xl bg-gradient-to-b from-[#FEF08A] via-[#F59E0B] to-[#D97706] bg-clip-text text-transparent leading-none my-1 tabular-nums">
+                50%
+              </div>
+              <div className="text-xs font-semibold text-white">Deposit via M-PESA</div>
+            </div>
           </div>
         </div>
       </section>
 
-      {/* 3. LIVE AVIATOR TELEMETRY STATS STRIP */}
+      {/* 2. LIVE TELEMETRY STATS STRIP */}
       <section className="border-b border-white/10 bg-[#101422]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 grid grid-cols-2 lg:grid-cols-4 gap-6">
           <div>
-            <div className="text-xs text-[#9299A6]">Analyzed Aviator Rounds</div>
+            <div className="text-xs text-[#9299A6]">Verified Flight Rounds</div>
             <div className="font-mono font-bold text-2xl sm:text-3xl text-white tabular-nums mt-1">
               {analytics ? analytics.sampleSize.toLocaleString() : '40'}
             </div>
@@ -313,21 +215,21 @@ export default function LandingPage({
             <div className="font-mono font-bold text-2xl sm:text-3xl text-[#28A909] tabular-nums mt-1">
               {analytics ? `${(100 - analytics.under2xPct).toFixed(1)}%` : '52.0%'}
             </div>
-            <div className="text-xs text-[#9299A6] mt-1">Live Aviator Analyzer</div>
+            <div className="text-xs text-[#9299A6] mt-1">Live Flight Telemetry</div>
           </div>
         </div>
       </section>
 
-      {/* 4. COMPLIANCE & FAQ */}
+      {/* 3. PLATFORM HIGHLIGHTS & FAQ */}
       <section className="max-w-[1440px] mx-auto px-4 sm:px-6 py-16 grid grid-cols-1 lg:grid-cols-2 gap-10">
         <div className="space-y-6">
           <div className="space-y-2">
             <h2 className="font-display font-bold text-2xl sm:text-3xl text-white">
-              Dedicated Aviator &amp; Odd Analyzer Platform
+              Built for Speed, Fairness &amp; Instant M-PESA
             </h2>
             <p className="text-sm text-[#9299A6] leading-relaxed">
               {compliance?.regulatoryNotice ||
-                'Focused exclusively on real-time Aviator flights, live odd telemetry, and instant M-PESA deposits.'}
+                'Sign in to access provably fair real-time flights, live telemetry, and instant M-PESA deposits.'}
             </p>
           </div>
 
@@ -337,7 +239,7 @@ export default function LandingPage({
               <div>
                 <div className="font-semibold text-white">Provably Fair Flight Engine</div>
                 <p className="text-xs text-[#9299A6] mt-1">
-                  Every Aviator round commits a cryptographic SHA-256 hash before takeoff and archives outcomes in PostgreSQL for live odd analysis.
+                  Every round commits a cryptographic SHA-256 hash before takeoff and archives outcomes for transparent verification.
                 </p>
               </div>
             </div>
@@ -383,7 +285,7 @@ export default function LandingPage({
         </div>
       </section>
 
-      {/* 5. FOOTER */}
+      {/* 4. FOOTER */}
       <footer className="border-t border-white/10 bg-[#070912] pb-20 md:pb-10">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div className="space-y-1.5">
@@ -391,19 +293,10 @@ export default function LandingPage({
               AVIATOR <span className="text-[#F12E3B]">X</span> · BEYOND THE LIMITS.
             </div>
             <p className="text-xs text-[#9299A6] max-w-xl">
-              18+ Responsible Gaming. Dedicated Aviator platform &amp; AI Odd Analyzer.
+              18+ Responsible Gaming. Provably fair real-time gaming platform.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-6 text-xs text-[#9299A6]">
-            <button type="button" onClick={() => onNavigate('dashboard')} className="hover:text-white cursor-pointer">
-              Dashboard
-            </button>
-            <button type="button" onClick={() => onNavigate('aviator')} className="hover:text-white cursor-pointer">
-              Aviator
-            </button>
-            <button type="button" onClick={() => onNavigate('ai')} className="hover:text-white cursor-pointer">
-              Aviator Analyzer
-            </button>
             <button type="button" onClick={() => onNavigate('promotions')} className="hover:text-white cursor-pointer">
               Promotions
             </button>

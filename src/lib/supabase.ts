@@ -218,11 +218,67 @@ export async function supabaseLogin(params: {
   });
 
   if (error || !data.user || !data.session) {
-    throw new Error(error?.message || 'Invalid email or password.');
+    const rawMsg = error?.message || 'Invalid email or password.';
+    if (rawMsg.toLowerCase().includes('email not confirmed')) {
+      throw new Error(
+        'Email not confirmed. Please open the confirmation link in your inbox or resend it below.',
+      );
+    }
+    throw new Error(rawMsg);
   }
 
   const user = await fetchProfileForAuthUser(data.user);
   return { token: data.session.access_token, user };
+}
+
+export async function supabaseResetPassword(email: string): Promise<void> {
+  if (!supabase) {
+    throw new Error('Supabase is not configured.');
+  }
+  const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+    redirectTo: window.location.origin,
+  });
+  if (error) {
+    throw new Error(error.message || 'Unable to send password reset email.');
+  }
+}
+
+export async function supabaseResendConfirmation(email: string): Promise<void> {
+  if (!supabase) {
+    throw new Error('Supabase is not configured.');
+  }
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: email.trim().toLowerCase(),
+  });
+  if (error) {
+    throw new Error(error.message || 'Unable to resend confirmation email.');
+  }
+}
+
+export async function supabaseHealthCheck(): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  detail: string;
+}> {
+  if (!supabase) {
+    return { ok: false, latencyMs: 0, detail: 'Not configured (using server/local auth)' };
+  }
+  const start = performance.now();
+  try {
+    const { error } = await supabase.from('profiles').select('id', { count: 'exact', head: true });
+    const latencyMs = Math.round(performance.now() - start);
+    if (error) {
+      return { ok: false, latencyMs, detail: error.message };
+    }
+    return { ok: true, latencyMs, detail: 'Supabase Auth & PostgreSQL reachable' };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - start),
+      detail: err instanceof Error ? err.message : 'Network error reaching Supabase',
+    };
+  }
 }
 
 export async function supabaseSignInWithGoogle(): Promise<void> {

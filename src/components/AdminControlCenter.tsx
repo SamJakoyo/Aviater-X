@@ -16,6 +16,12 @@ import {
   Lock,
   Sliders,
   Loader2,
+  BarChart3,
+  Activity,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Copy,
 } from 'lucide-react';
 import {
   authFetch,
@@ -32,6 +38,11 @@ import {
   supabaseLoadAdminRecords,
 } from '../lib/supabase.ts';
 import { localAviatorEngine } from '../lib/localAviatorEngine.ts';
+import {
+  getLocalTrafficSummary,
+  runLiveDiagnostics,
+  type FullDiagnosticReport,
+} from '../lib/siteAnalytics.ts';
 import type {
   AIReportItem,
   ComplianceConfig,
@@ -44,6 +55,8 @@ import type {
 
 type AdminTab =
   | 'overview'
+  | 'analytics'
+  | 'diagnostics'
   | 'users'
   | 'games'
   | 'aviator'
@@ -126,16 +139,18 @@ interface AdminOverviewData {
 
 const ADMIN_TABS: { id: AdminTab; label: string; Icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'A. Overview', Icon: LayoutDashboard },
-  { id: 'users', label: 'B. Users', Icon: Users },
-  { id: 'games', label: 'C. Games', Icon: Gamepad2 },
-  { id: 'aviator', label: 'D. Aviator Engine', Icon: Plane },
-  { id: 'ai', label: 'E. AI Management', Icon: BrainCircuit },
-  { id: 'website', label: 'F. Website CMS', Icon: Globe },
-  { id: 'mobile', label: 'G. Mobile Apps', Icon: Smartphone },
-  { id: 'payments', label: 'H. M-PESA Payments', Icon: CreditCard },
-  { id: 'promotions', label: 'I. Promotions', Icon: Gift },
-  { id: 'security', label: 'J. Security & Audit', Icon: ShieldCheck },
-  { id: 'reports', label: 'K. Reports Export', Icon: FileBarChart2 },
+  { id: 'analytics', label: 'B. Website Analytics', Icon: BarChart3 },
+  { id: 'diagnostics', label: 'C. Live Checkups & Endpoints', Icon: Activity },
+  { id: 'users', label: 'D. Users', Icon: Users },
+  { id: 'games', label: 'E. Games', Icon: Gamepad2 },
+  { id: 'aviator', label: 'F. Aviator Engine', Icon: Plane },
+  { id: 'ai', label: 'G. AI Management', Icon: BrainCircuit },
+  { id: 'website', label: 'H. Website CMS', Icon: Globe },
+  { id: 'mobile', label: 'I. Mobile Apps', Icon: Smartphone },
+  { id: 'payments', label: 'J. M-PESA Payments', Icon: CreditCard },
+  { id: 'promotions', label: 'K. Promotions', Icon: Gift },
+  { id: 'security', label: 'L. Security & Audit', Icon: ShieldCheck },
+  { id: 'reports', label: 'M. Reports Export', Icon: FileBarChart2 },
 ];
 
 export default function AdminControlCenter({
@@ -152,6 +167,11 @@ export default function AdminControlCenter({
   const [toast, setToast] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [staticMode, setStaticMode] = useState(false);
+
+  // Live Website Checkups, Endpoint Diagnostics & Analytics state
+  const [diagnostics, setDiagnostics] = useState<FullDiagnosticReport | null>(null);
+  const [runningDiag, setRunningDiag] = useState(false);
+  const [autoCheck, setAutoCheck] = useState(false);
 
   // New promo form
   const [promoCode, setPromoCode] = useState('');
@@ -342,9 +362,29 @@ export default function AdminControlCenter({
     }
   };
 
+  const runCheckup = async () => {
+    if (!isOwnerAdmin(user)) return;
+    setRunningDiag(true);
+    try {
+      const report = await runLiveDiagnostics();
+      setDiagnostics(report);
+    } finally {
+      setRunningDiag(false);
+    }
+  };
+
   useEffect(() => {
     void fetchOverview();
+    void runCheckup();
   }, [user?.email]);
+
+  useEffect(() => {
+    if (!autoCheck) return;
+    const id = setInterval(() => {
+      void runCheckup();
+    }, 30000);
+    return () => clearInterval(id);
+  }, [autoCheck, user?.email]);
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -636,7 +676,7 @@ export default function AdminControlCenter({
 
               <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-2 text-xs text-[#C5CAD3]">
                 <div className="font-display font-bold text-base text-white">
-                  Compliance & Production Lock Summary
+                  Compliance &amp; Production Lock Summary
                 </div>
                 <p>
                   Real-Money Gaming: <strong>DISABLED</strong> · M-PESA Production Settlement: <strong>DISABLED (Sandbox Active)</strong> · Deposit-Linked Promotions: <strong>DISABLED_PENDING_APPROVAL</strong> · Live Game Outcome Manipulation: <strong>STRICTLY PROHIBITED</strong>
@@ -645,7 +685,406 @@ export default function AdminControlCenter({
             </div>
           )}
 
-          {/* B. USER MANAGEMENT */}
+          {/* B. WEBSITE ANALYTICS */}
+          {tab === 'analytics' && (() => {
+            const traffic = diagnostics?.traffic || getLocalTrafficSummary();
+            const viewEntries = Object.entries(traffic.viewCounts).sort((a, b) => b[1] - a[1]);
+            const maxViewCount = Math.max(1, ...viewEntries.map(([, c]) => c));
+            const totalDevices = Math.max(
+              1,
+              traffic.deviceCounts.desktop + traffic.deviceCounts.tablet + traffic.deviceCounts.mobile,
+            );
+            const depositConversionPct =
+              data.kpis.totalUsers > 0
+                ? ((data.kpis.completedPayments / data.kpis.totalUsers) * 100).toFixed(1)
+                : '0.0';
+            const withdrawalList = data.withdrawals || [];
+            const totalWithdrawnKes = withdrawalList
+              .filter((w) => w.status !== 'REJECTED')
+              .reduce((sum, w) => sum + Number(w.grossAmountKes || 0), 0);
+
+            return (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-[#9299A6]">
+                    Live traffic telemetry, view engagement, device mix, and player conversion metrics.
+                  </div>
+                  <button
+                    type="button"
+                    disabled={runningDiag}
+                    onClick={() => void runCheckup()}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#F12E3B] hover:brightness-110 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {runningDiag ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Refresh Analytics</span>
+                  </button>
+                </div>
+
+                {/* Analytics KPI Cards */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  {[
+                    { label: 'Total Page Views', val: traffic.totalPageViews.toLocaleString() },
+                    { label: 'Unique Sessions', val: traffic.uniqueSessions.toLocaleString() },
+                    {
+                      label: 'Avg Views / Session',
+                      val:
+                        traffic.uniqueSessions > 0
+                          ? (traffic.totalPageViews / traffic.uniqueSessions).toFixed(1)
+                          : '0.0',
+                    },
+                    { label: 'Active Accounts', val: `${data.kpis.activeUsers}/${data.kpis.totalUsers}` },
+                    { label: 'Deposit Conversion', val: `${depositConversionPct}%` },
+                    { label: 'Total Deposits', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
+                    { label: 'Withdrawal Volume', val: `KSh ${totalWithdrawnKes.toLocaleString()}` },
+                    { label: 'Live Connected Pilots', val: data.engineHealth.connectedClients },
+                  ].map((card) => (
+                    <div key={card.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                      <div className="text-xs text-[#9299A6]">{card.label}</div>
+                      <div className="font-mono font-bold text-xl tabular-nums text-white mt-1">
+                        {card.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Page Popularity + Device Breakdown */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-7 p-5 rounded-xl bg-[#141720] border border-white/10 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display font-bold text-base text-white">
+                        Traffic by Route / View
+                      </h2>
+                      <span className="text-[11px] font-mono text-[#9299A6]">
+                        {viewEntries.length} active routes
+                      </span>
+                    </div>
+                    {viewEntries.length === 0 ? (
+                      <p className="text-xs text-[#9299A6]">
+                        Page views will appear here automatically as visitors navigate the website.
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        {viewEntries.map(([viewName, count]) => {
+                          const pct = Math.round((count / maxViewCount) * 100);
+                          return (
+                            <div key={viewName} className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-mono text-white uppercase">{viewName}</span>
+                                <span className="font-mono text-[#C5CAD3] tabular-nums">
+                                  {count} views
+                                </span>
+                              </div>
+                              <div className="h-2 rounded-full bg-[#080A10] overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-[#F12E3B] to-[#FF6B75]"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="lg:col-span-5 p-5 rounded-xl bg-[#141720] border border-white/10 space-y-4">
+                    <h2 className="font-display font-bold text-base text-white">Device Mix</h2>
+                    <div className="space-y-3.5">
+                      {(
+                        [
+                          { label: 'Desktop', count: traffic.deviceCounts.desktop, color: '#38BDF8' },
+                          { label: 'Mobile', count: traffic.deviceCounts.mobile, color: '#28A909' },
+                          { label: 'Tablet', count: traffic.deviceCounts.tablet, color: '#F59E0B' },
+                        ] as const
+                      ).map((d) => {
+                        const pct = Math.round((d.count / totalDevices) * 100);
+                        return (
+                          <div key={d.label} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-[#C5CAD3]">{d.label}</span>
+                              <span className="font-mono text-white tabular-nums">
+                                {d.count} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="h-2 rounded-full bg-[#080A10] overflow-hidden">
+                              <div
+                                className="h-full rounded-full"
+                                style={{ width: `${pct}%`, backgroundColor: d.color }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="pt-3 border-t border-white/10 text-xs text-[#9299A6] space-y-1">
+                      <div>
+                        Data Source:{' '}
+                        <span className="text-white font-mono">
+                          {diagnostics?.serverDiagnostics
+                            ? 'Express Live Beacon'
+                            : 'Client Session Tracker'}
+                        </span>
+                      </div>
+                      <div>
+                        Aviator Round Throughput:{' '}
+                        <span className="text-white font-mono">
+                          Round #{data.engineHealth.currentRound} ({data.engineHealth.phase})
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Recent Page Views Stream */}
+                <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                  <div className="px-4 py-3 border-b border-white/10 text-xs font-semibold text-white">
+                    Recent Live Traffic Events ({traffic.recentEvents.length})
+                  </div>
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-[#080A10] text-[#9299A6]">
+                      <tr>
+                        <th className="px-4 py-2">View</th>
+                        <th className="px-4 py-2">Device</th>
+                        <th className="px-4 py-2">Session</th>
+                        <th className="px-4 py-2">Timestamp</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5 font-mono">
+                      {traffic.recentEvents.slice(0, 15).map((ev, idx) => (
+                        <tr key={`${ev.timestamp}-${idx}`}>
+                          <td className="px-4 py-2 text-white uppercase">{ev.view}</td>
+                          <td className="px-4 py-2 text-[#C5CAD3]">{ev.device}</td>
+                          <td className="px-4 py-2 text-[#9299A6]">{ev.sessionId}</td>
+                          <td className="px-4 py-2 text-[#9299A6]">
+                            {new Date(ev.timestamp).toLocaleTimeString()}
+                          </td>
+                        </tr>
+                      ))}
+                      {traffic.recentEvents.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="px-4 py-6 text-center text-[#9299A6] font-sans">
+                            No traffic events captured yet.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* C. LIVE WEBSITE CHECKUPS & ENDPOINT DIAGNOSTICS */}
+          {tab === 'diagnostics' && (
+            <div className="space-y-6">
+              {/* Top Action Bar */}
+              <div className="p-4 rounded-xl bg-[#141720] border border-white/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  {diagnostics?.overallStatus === 'HEALTHY' ? (
+                    <CheckCircle2 className="w-6 h-6 text-[#28A909] shrink-0" />
+                  ) : diagnostics?.overallStatus === 'CRITICAL' ? (
+                    <XCircle className="w-6 h-6 text-[#F12E3B] shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-6 h-6 text-amber-400 shrink-0" />
+                  )}
+                  <div>
+                    <div className="font-display font-bold text-base text-white flex items-center gap-2">
+                      <span>
+                        System Status: {diagnostics?.overallStatus || 'CHECKING...'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#9299A6]">
+                      Hosting Mode:{' '}
+                      <span className="font-mono text-white">
+                        {diagnostics?.hostingMode || 'DETECTING'}
+                      </span>
+                      {diagnostics?.checkedAt && (
+                        <> · Last checked {new Date(diagnostics.checkedAt).toLocaleTimeString()}</>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAutoCheck((v) => !v)}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      autoCheck
+                        ? 'bg-[#28A909]/20 border-[#28A909]/50 text-[#28A909]'
+                        : 'bg-[#080A10] border-white/10 text-[#C5CAD3] hover:text-white'
+                    }`}
+                  >
+                    Auto-Check (30s): {autoCheck ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!diagnostics) return;
+                      void navigator.clipboard
+                        .writeText(JSON.stringify(diagnostics, null, 2))
+                        .then(() => flash('Diagnostics report copied to clipboard.'));
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#080A10] hover:bg-white/10 border border-white/10 text-xs font-semibold text-[#C5CAD3] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={runningDiag}
+                    onClick={() => void runCheckup()}
+                    className="px-4 py-1.5 rounded-lg bg-[#F12E3B] hover:brightness-110 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {runningDiag ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Activity className="w-3.5 h-3.5" />
+                    )}
+                    <span>{runningDiag ? 'Running Checkup...' : 'Run Full Checkup'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Server Runtime Strip (when full-stack Express is live) */}
+              {diagnostics?.serverDiagnostics && (
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                  {[
+                    { label: 'Node Runtime', val: diagnostics.serverDiagnostics.server.nodeVersion },
+                    {
+                      label: 'Server Uptime',
+                      val: `${Math.floor(diagnostics.serverDiagnostics.server.uptimeSeconds / 60)}m ${diagnostics.serverDiagnostics.server.uptimeSeconds % 60}s`,
+                    },
+                    {
+                      label: 'Memory (RSS)',
+                      val: `${diagnostics.serverDiagnostics.server.memoryRssMb} MB`,
+                    },
+                    {
+                      label: 'DB Probe (SELECT 1)',
+                      val: `${diagnostics.serverDiagnostics.database.latencyMs} ms`,
+                    },
+                    {
+                      label: 'Gemini AI / M-PESA',
+                      val: `${diagnostics.serverDiagnostics.services.geminiConfigured ? 'AI OK' : 'AI OFF'} · ${diagnostics.serverDiagnostics.services.mpesaConfigured ? 'Daraja OK' : 'Sandbox'}`,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="p-3.5 rounded-xl bg-[#141720] border border-white/10"
+                    >
+                      <div className="text-[11px] text-[#9299A6]">{item.label}</div>
+                      <div className="font-mono font-bold text-sm text-white mt-1 tabular-nums">
+                        {item.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Live Website Checkups Grid */}
+              <div className="space-y-3">
+                <h2 className="font-display font-bold text-base text-white">
+                  Live Website Checkups
+                </h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {(diagnostics?.checkups || []).map((chk) => (
+                    <div
+                      key={chk.id}
+                      className="p-4 rounded-xl bg-[#141720] border border-white/10 flex items-start justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-mono uppercase text-[#9299A6]">
+                            {chk.category}
+                          </span>
+                          {typeof chk.latencyMs === 'number' && chk.latencyMs > 0 && (
+                            <span className="text-[10px] font-mono text-[#38BDF8] tabular-nums">
+                              {chk.latencyMs}ms
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-sm font-semibold text-white">{chk.name}</div>
+                        <p className="text-xs text-[#9299A6] leading-relaxed">{chk.detail}</p>
+                      </div>
+                      <span
+                        className={`shrink-0 px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
+                          chk.status === 'PASS'
+                            ? 'bg-[#28A909]/20 text-[#28A909]'
+                            : chk.status === 'WARN'
+                              ? 'bg-amber-500/20 text-amber-400'
+                              : 'bg-[#F12E3B]/20 text-[#F12E3B]'
+                        }`}
+                      >
+                        {chk.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Endpoint Diagnostics Table */}
+              <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">
+                    Live Endpoint Diagnostics ({diagnostics?.endpoints.length || 0} probes)
+                  </span>
+                  <span className="text-[11px] text-[#9299A6]">
+                    Real HTTP &amp; WebSocket latency measurements from current origin
+                  </span>
+                </div>
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-[#080A10] text-[#9299A6]">
+                    <tr>
+                      <th className="px-4 py-2.5">Endpoint</th>
+                      <th className="px-4 py-2.5">Method</th>
+                      <th className="px-4 py-2.5">HTTP</th>
+                      <th className="px-4 py-2.5">Latency</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5">Diagnostic Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {(diagnostics?.endpoints || []).map((ep) => (
+                      <tr key={ep.id}>
+                        <td className="px-4 py-2.5">
+                          <div className="font-semibold text-white">{ep.label}</div>
+                          <div className="font-mono text-[11px] text-[#9299A6]">{ep.path}</div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[#C5CAD3]">{ep.method}</td>
+                        <td className="px-4 py-2.5 font-mono text-white tabular-nums">
+                          {ep.httpCode}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[#38BDF8] tabular-nums">
+                          {ep.latencyMs} ms
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
+                              ep.status === 'PASS'
+                                ? 'bg-[#28A909]/20 text-[#28A909]'
+                                : ep.status === 'WARN'
+                                  ? 'bg-amber-500/20 text-amber-400'
+                                  : 'bg-[#F12E3B]/20 text-[#F12E3B]'
+                            }`}
+                          >
+                            {ep.status}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-[#C5CAD3]">{ep.detail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* D. USER MANAGEMENT */}
           {tab === 'users' && (
             <div className="space-y-4">
               <input

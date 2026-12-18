@@ -21,16 +21,27 @@ export async function getOrCreateUser(params: {
   displayName?: string | null;
   avatarUrl?: string | null;
 }) {
+  const normalizedEmail = params.email.trim().toLowerCase();
   try {
-    const existing = await db.select().from(users).where(eq(users.uid, params.uid));
+    const existingByUid = await db.select().from(users).where(eq(users.uid, params.uid));
+    const existingByEmail =
+      existingByUid.length === 0 && normalizedEmail
+        ? await db.select().from(users).where(sql`lower(${users.email}) = ${normalizedEmail}`)
+        : [];
+    const existing = existingByUid.length > 0 ? existingByUid : existingByEmail;
+
     if (existing.length > 0) {
-      const u = existing[0];
+      // Prefer a row that already has a passwordHash or SUPER_ADMIN role if duplicates ever existed
+      const u =
+        existing.find((row) => row.role === 'SUPER_ADMIN' && row.passwordHash) ||
+        existing.find((row) => Boolean(row.passwordHash)) ||
+        existing[0];
       const shouldUpgradeAdmin =
-        params.email.toLowerCase() === INITIAL_ADMIN_EMAIL.toLowerCase() && u.role === 'USER';
+        normalizedEmail === INITIAL_ADMIN_EMAIL.toLowerCase() && u.role === 'USER';
       const [updated] = await db
         .update(users)
         .set({
-          email: params.email,
+          email: normalizedEmail || u.email,
           displayName: params.displayName || u.displayName,
           avatarUrl: params.avatarUrl || u.avatarUrl,
           role: shouldUpgradeAdmin ? 'SUPER_ADMIN' : u.role,
@@ -41,14 +52,14 @@ export async function getOrCreateUser(params: {
       return updated;
     }
 
-    const isInitialAdmin = params.email.toLowerCase() === INITIAL_ADMIN_EMAIL.toLowerCase();
+    const isInitialAdmin = normalizedEmail === INITIAL_ADMIN_EMAIL.toLowerCase();
     const referralCode = generateReferralCode(params.uid);
     const [created] = await db
       .insert(users)
       .values({
         uid: params.uid,
-        email: params.email,
-        displayName: params.displayName || params.email.split('@')[0] || 'Pilot',
+        email: normalizedEmail,
+        displayName: params.displayName || normalizedEmail.split('@')[0] || 'Pilot',
         avatarUrl: params.avatarUrl || null,
         role: isInitialAdmin ? 'SUPER_ADMIN' : 'USER',
         referralCode,
@@ -59,7 +70,7 @@ export async function getOrCreateUser(params: {
       })
       .onConflictDoUpdate({
         target: users.uid,
-        set: { email: params.email, lastLoginAt: new Date() },
+        set: { email: normalizedEmail, lastLoginAt: new Date() },
       })
       .returning();
 

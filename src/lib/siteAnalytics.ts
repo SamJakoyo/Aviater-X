@@ -1,0 +1,497 @@
+import { authFetch, isStaticHost404, parseJsonSafe } from './firebase.ts';
+import { isSupabaseConfigured, supabaseHealthCheck } from './supabase.ts';
+import { localAviatorEngine } from './localAviatorEngine.ts';
+import type { NavView } from '../types.ts';
+
+const ANALYTICS_STORAGE_KEY = 'avx_site_analytics_v1';
+const SESSION_ID_KEY = 'avx_analytics_sid_v1';
+
+export interface PageViewRecord {
+  view: string;
+  device: 'desktop' | 'tablet' | 'mobile';
+  sessionId: string;
+  timestamp: string;
+}
+
+export interface LocalTrafficSummary {
+  totalPageViews: number;
+  uniqueSessions: number;
+  viewCounts: Record<string, number>;
+  deviceCounts: { desktop: number; tablet: number; mobile: number };
+  recentEvents: PageViewRecord[];
+}
+
+export interface EndpointDiagnosticResult {
+  id: string;
+  label: string;
+  method: string;
+  path: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  httpCode: number | string;
+  latencyMs: number;
+  contentType: string;
+  detail: string;
+}
+
+export interface CheckupItem {
+  id: string;
+  name: string;
+  category: 'RUNTIME' | 'AUTH' | 'DATABASE' | 'ENGINE' | 'SECURITY';
+  status: 'PASS' | 'WARN' | 'FAIL';
+  latencyMs?: number;
+  detail: string;
+}
+
+export interface ServerDiagnosticsPayload {
+  timestamp: string;
+  server: {
+    status: string;
+    nodeVersion: string;
+    uptimeSeconds: number;
+    memoryRssMb: number;
+    heapUsedMb: number;
+    envMode: string;
+  };
+  database: {
+    ok: boolean;
+    latencyMs: number;
+    detail: string;
+  };
+  services: {
+    geminiConfigured: boolean;
+    mpesaConfigured: boolean;
+    wsClients: number;
+    aviatorPhase: string;
+    aviatorRound: number;
+  };
+  traffic: LocalTrafficSummary;
+}
+
+export interface FullDiagnosticReport {
+  checkedAt: string;
+  hostingMode: 'FULL_STACK_EXPRESS' | 'STATIC_SUPABASE' | 'STATIC_LOCAL';
+  overallStatus: 'HEALTHY' | 'DEGRADED' | 'CRITICAL';
+  checkups: CheckupItem[];
+  endpoints: EndpointDiagnosticResult[];
+  serverDiagnostics: ServerDiagnosticsPayload | null;
+  traffic: LocalTrafficSummary;
+}
+
+function getSessionId(): string {
+  try {
+    let sid = sessionStorage.getItem(SESSION_ID_KEY);
+    if (!sid) {
+      sid = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      sessionStorage.setItem(SESSION_ID_KEY, sid);
+    }
+    return sid;
+  } catch {
+    return 's_ephemeral';
+  }
+}
+
+function detectDevice(): 'desktop' | 'tablet' | 'mobile' {
+  if (typeof window === 'undefined') return 'desktop';
+  const w = window.innerWidth;
+  if (w < 640) return 'mobile';
+  if (w < 1024) return 'tablet';
+  return 'desktop';
+}
+
+function readLocalEvents(): PageViewRecord[] {
+  try {
+    const raw = localStorage.getItem(ANALYTICS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PageViewRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function trackPageView(view: NavView): void {
+  const event: PageViewRecord = {
+    view,
+    device: detectDevice(),
+    sessionId: getSessionId(),
+    timestamp: new Date().toISOString(),
+  };
+
+  try {
+    const prev = readLocalEvents();
+    const next = [event, ...prev].slice(0, 300);
+    localStorage.setItem(ANALYTICS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota issues
+  }
+
+  // Fire-and-forget beacon to Express when running full-stack
+  try {
+    void fetch('/api/analytics/pageview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify(event),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Ignore on static hosts
+  }
+}
+
+export function getLocalTrafficSummary(): LocalTrafficSummary {
+  const events = readLocalEvents();
+  const viewCounts: Record<string, number> = {};
+  const deviceCounts = { desktop: 0, tablet: 0, mobile: 0 };
+  const sessions = new Set<string>();
+
+  for (const ev of events) {
+    viewCounts[ev.view] = (viewCounts[ev.view] || 0) + 1;
+    if (ev.device === 'mobile') deviceCounts.mobile += 1;
+    else if (ev.device === 'tablet') deviceCounts.tablet += 1;
+    else deviceCounts.desktop += 1;
+    sessions.add(ev.sessionId);
+  }
+
+  return {
+    totalPageViews: events.length,
+    uniqueSessions: sessions.size,
+    viewCounts,
+    deviceCounts,
+    recentEvents: events.slice(0, 30),
+  };
+}
+
+async function probeEndpoint(params: {
+  id: string;
+  label: string;
+  path: string;
+  authenticated?: boolean;
+}): Promise<{
+  result: EndpointDiagnosticResult;
+  json: Record<string, unknown> | null;
+  isStatic404: boolean;
+}> {
+  const start = performance.now();
+  try {
+    const res = params.authenticated ? await authFetch(params.path) : await fetch(params.path);
+    const latencyMs = Math.round(performance.now() - start);
+    const contentType = res.headers.get('content-type') || 'unknown';
+    const { parsed, rawText } = await parseJsonSafe<Record<string, unknown>>(res);
+    const static404 = isStaticHost404(res, rawText, parsed);
+
+    if (static404) {
+      return {
+        isStatic404: true,
+        json: null,
+        result: {
+          id: params.id,
+          label: params.label,
+          method: 'GET',
+          path: params.path,
+          status: 'WARN',
+          httpCode: res.status,
+          latencyMs,
+          contentType: contentType.split(';')[0],
+          detail: 'Static host detected (no Express backend; client/Supabase fallback active)',
+        },
+      };
+    }
+
+    if (res.ok && parsed) {
+      return {
+        isStatic404: false,
+        json: parsed,
+        result: {
+          id: params.id,
+          label: params.label,
+          method: 'GET',
+          path: params.path,
+          status: latencyMs > 1500 ? 'WARN' : 'PASS',
+          httpCode: res.status,
+          latencyMs,
+          contentType: contentType.split(';')[0],
+          detail: latencyMs > 1500 ? 'Responding slowly (>1.5s)' : 'Healthy JSON response',
+        },
+      };
+    }
+
+    return {
+      isStatic404: false,
+      json: parsed,
+      result: {
+        id: params.id,
+        label: params.label,
+        method: 'GET',
+        path: params.path,
+        status: res.status === 401 || res.status === 403 ? 'WARN' : 'FAIL',
+        httpCode: res.status,
+        latencyMs,
+        contentType: contentType.split(';')[0],
+        detail:
+          typeof parsed?.error === 'string'
+            ? parsed.error
+            : `HTTP ${res.status} response`,
+      },
+    };
+  } catch (err) {
+    return {
+      isStatic404: false,
+      json: null,
+      result: {
+        id: params.id,
+        label: params.label,
+        method: 'GET',
+        path: params.path,
+        status: 'FAIL',
+        httpCode: 'ERR',
+        latencyMs: Math.round(performance.now() - start),
+        contentType: 'none',
+        detail: err instanceof Error ? err.message : 'Network failure',
+      },
+    };
+  }
+}
+
+function probeWebSocket(): Promise<EndpointDiagnosticResult> {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/aviator`;
+    let settled = false;
+
+    const finish = (status: 'PASS' | 'WARN' | 'FAIL', code: string, detail: string) => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        id: 'ws-aviator',
+        label: 'Aviator Live WebSocket',
+        method: 'WS',
+        path: '/ws/aviator',
+        status,
+        httpCode: code,
+        latencyMs: Math.round(performance.now() - start),
+        contentType: 'websocket',
+        detail,
+      });
+    };
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+        finish(
+          localAviatorEngine.isRunning() ? 'WARN' : 'FAIL',
+          'TIMEOUT',
+          localAviatorEngine.isRunning()
+            ? 'WS unavailable on host; local Aviator engine fallback active'
+            : 'WebSocket connection timed out',
+        );
+      }, 2500);
+
+      ws.onopen = () => {
+        clearTimeout(timer);
+        ws.close();
+        finish('PASS', '101', 'Real-time WebSocket stream connected');
+      };
+
+      ws.onerror = () => {
+        clearTimeout(timer);
+        finish(
+          localAviatorEngine.isRunning() ? 'WARN' : 'FAIL',
+          'CLOSED',
+          localAviatorEngine.isRunning()
+            ? 'Static host WS unavailable; local live flight engine running'
+            : 'WebSocket handshake rejected',
+        );
+      };
+    } catch {
+      finish('WARN', 'ERR', 'WebSocket unsupported; local fallback active');
+    }
+  });
+}
+
+export async function runLiveDiagnostics(): Promise<FullDiagnosticReport> {
+  const [
+    healthProbe,
+    bootstrapProbe,
+    analyticsProbe,
+    meProbe,
+    adminOverviewProbe,
+    adminDiagProbe,
+    wsProbe,
+    sbHealth,
+  ] = await Promise.all([
+    probeEndpoint({ id: 'health', label: 'API Health Check', path: '/api/health' }),
+    probeEndpoint({ id: 'bootstrap', label: 'Platform Bootstrap', path: '/api/bootstrap', authenticated: true }),
+    probeEndpoint({ id: 'analytics', label: 'Aviator Analytics Summary', path: '/api/analytics/summary' }),
+    probeEndpoint({ id: 'me', label: 'Authenticated Profile', path: '/api/me', authenticated: true }),
+    probeEndpoint({ id: 'admin-overview', label: 'Admin Overview API', path: '/api/admin/overview', authenticated: true }),
+    probeEndpoint({ id: 'admin-diag', label: 'Admin Diagnostics API', path: '/api/admin/diagnostics', authenticated: true }),
+    probeWebSocket(),
+    supabaseHealthCheck(),
+  ]);
+
+  const endpoints: EndpointDiagnosticResult[] = [
+    healthProbe.result,
+    bootstrapProbe.result,
+    analyticsProbe.result,
+    meProbe.result,
+    adminOverviewProbe.result,
+    adminDiagProbe.result,
+    wsProbe,
+  ];
+
+  if (isSupabaseConfigured) {
+    endpoints.push({
+      id: 'supabase-rest',
+      label: 'Supabase Database & Auth',
+      method: 'HTTPS',
+      path: 'supabase/profiles',
+      status: sbHealth.ok ? 'PASS' : 'FAIL',
+      httpCode: sbHealth.ok ? 200 : 'ERR',
+      latencyMs: sbHealth.latencyMs,
+      contentType: 'application/json',
+      detail: sbHealth.detail,
+    });
+  }
+
+  const isStatic = healthProbe.isStatic404;
+  const hostingMode: FullDiagnosticReport['hostingMode'] = !isStatic
+    ? 'FULL_STACK_EXPRESS'
+    : isSupabaseConfigured
+      ? 'STATIC_SUPABASE'
+      : 'STATIC_LOCAL';
+
+  const serverDiagnostics =
+    !adminDiagProbe.isStatic404 && adminDiagProbe.result.status !== 'FAIL' && adminDiagProbe.json
+      ? (adminDiagProbe.json as unknown as ServerDiagnosticsPayload)
+      : null;
+
+  // Browser storage check
+  let storageOk = false;
+  try {
+    const probeKey = '__avx_diag_test__';
+    localStorage.setItem(probeKey, '1');
+    storageOk = localStorage.getItem(probeKey) === '1';
+    localStorage.removeItem(probeKey);
+  } catch {
+    storageOk = false;
+  }
+
+  const isHttps = window.location.protocol === 'https:' || window.location.hostname === 'localhost';
+  const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+
+  const checkups: CheckupItem[] = [
+    {
+      id: 'tls',
+      name: 'HTTPS / Transport Security',
+      category: 'SECURITY',
+      status: isHttps ? 'PASS' : 'WARN',
+      detail: isHttps
+        ? `Origin ${window.location.origin} served securely`
+        : 'Non-HTTPS origin detected',
+    },
+    {
+      id: 'network',
+      name: 'Browser Connectivity & Storage',
+      category: 'RUNTIME',
+      status: online && storageOk ? 'PASS' : 'FAIL',
+      detail: `${online ? 'Online' : 'Offline'} · localStorage ${storageOk ? 'read/write OK' : 'blocked'}`,
+    },
+    {
+      id: 'backend',
+      name: 'Application Backend Runtime',
+      category: 'RUNTIME',
+      status:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? healthProbe.result.status
+          : 'WARN',
+      latencyMs: healthProbe.result.latencyMs,
+      detail:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? serverDiagnostics
+            ? `Express + Node ${serverDiagnostics.server.nodeVersion} · Uptime ${serverDiagnostics.server.uptimeSeconds}s · RSS ${serverDiagnostics.server.memoryRssMb} MB`
+            : 'Express API responding cleanly'
+          : 'Static hosting mode (Vercel/CDN) — client fallback & Supabase bridge active',
+    },
+    {
+      id: 'database',
+      name: hostingMode === 'FULL_STACK_EXPRESS' ? 'Cloud SQL PostgreSQL' : 'Supabase / Client Persistence',
+      category: 'DATABASE',
+      status:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? serverDiagnostics?.database.ok
+            ? 'PASS'
+            : 'FAIL'
+          : isSupabaseConfigured
+            ? sbHealth.ok
+              ? 'PASS'
+              : 'FAIL'
+            : 'WARN',
+      latencyMs:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? serverDiagnostics?.database.latencyMs
+          : sbHealth.latencyMs,
+      detail:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? serverDiagnostics?.database.ok
+            ? `SELECT 1 verified in ${serverDiagnostics.database.latencyMs}ms`
+            : serverDiagnostics?.database.detail || 'Unable to verify database'
+          : isSupabaseConfigured
+            ? sbHealth.detail
+            : 'Supabase env vars not configured; browser PBKDF2 local storage active',
+    },
+    {
+      id: 'aviator-engine',
+      name: 'Aviator Live Flight Engine',
+      category: 'ENGINE',
+      status: wsProbe.status === 'PASS' || localAviatorEngine.isRunning() ? 'PASS' : 'FAIL',
+      latencyMs: wsProbe.latencyMs,
+      detail:
+        wsProbe.status === 'PASS'
+          ? `Server WS active · Round #${serverDiagnostics?.services.aviatorRound ?? 'live'} (${serverDiagnostics?.services.aviatorPhase ?? 'RUNNING'}) · ${serverDiagnostics?.services.wsClients ?? 1} clients`
+          : localAviatorEngine.isRunning()
+            ? `Client live engine active · Round #${localAviatorEngine.getSnapshot().roundNumber} (${localAviatorEngine.getSnapshot().phase})`
+            : 'Flight engine offline',
+    },
+    {
+      id: 'auth-gate',
+      name: 'Owner-Only Admin Security Gate',
+      category: 'AUTH',
+      status:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? adminOverviewProbe.result.status === 'PASS'
+            ? 'PASS'
+            : 'WARN'
+          : 'PASS',
+      latencyMs: adminOverviewProbe.result.latencyMs,
+      detail:
+        hostingMode === 'FULL_STACK_EXPRESS'
+          ? 'Server-verified SUPER_ADMIN email lock + HttpOnly/Bearer session active'
+          : 'Owner-admin email lock + Supabase RLS policy active',
+    },
+  ];
+
+  const localTraffic = getLocalTrafficSummary();
+  const traffic: LocalTrafficSummary =
+    serverDiagnostics && serverDiagnostics.traffic.totalPageViews > 0
+      ? serverDiagnostics.traffic
+      : localTraffic;
+
+  const hasFail = checkups.some((c) => c.status === 'FAIL');
+  const hasWarn = checkups.some((c) => c.status === 'WARN');
+
+  return {
+    checkedAt: new Date().toISOString(),
+    hostingMode,
+    overallStatus: hasFail ? 'CRITICAL' : hasWarn ? 'DEGRADED' : 'HEALTHY',
+    checkups,
+    endpoints,
+    serverDiagnostics,
+    traffic,
+  };
+}

@@ -76,7 +76,7 @@ export default function Navbar({
             </span>
           </button>
 
-          {/* Zone 2: Focused Aviator + Analyzer Navigation */}
+          {/* Zone 2: Focused Navigation (hide Aviator, Dashboard, and Aviator Analyzer on landing page) */}
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#C5CAD3]">
             <button
               type="button"
@@ -89,39 +89,43 @@ export default function Navbar({
             >
               Home
             </button>
-            <button
-              type="button"
-              onClick={() => go('dashboard')}
-              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
-                activeView === 'dashboard'
-                  ? 'text-white border-[#F12E3B]'
-                  : 'border-transparent hover:text-white'
-              }`}
-            >
-              Dashboard
-            </button>
-            <button
-              type="button"
-              onClick={() => go('aviator')}
-              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
-                activeView === 'aviator'
-                  ? 'text-white border-[#F12E3B]'
-                  : 'border-transparent hover:text-white'
-              }`}
-            >
-              Aviator
-            </button>
-            <button
-              type="button"
-              onClick={() => go('ai')}
-              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
-                activeView === 'ai'
-                  ? 'text-white border-[#F12E3B]'
-                  : 'border-transparent hover:text-white'
-              }`}
-            >
-              Aviator Analyzer
-            </button>
+            {activeView !== 'home' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => go('dashboard')}
+                  className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
+                    activeView === 'dashboard'
+                      ? 'text-white border-[#F12E3B]'
+                      : 'border-transparent hover:text-white'
+                  }`}
+                >
+                  Dashboard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => go('aviator')}
+                  className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
+                    activeView === 'aviator'
+                      ? 'text-white border-[#F12E3B]'
+                      : 'border-transparent hover:text-white'
+                  }`}
+                >
+                  Aviator
+                </button>
+                <button
+                  type="button"
+                  onClick={() => go('ai')}
+                  className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
+                    activeView === 'ai'
+                      ? 'text-white border-[#F12E3B]'
+                      : 'border-transparent hover:text-white'
+                  }`}
+                >
+                  Aviator Analyzer
+                </button>
+              </>
+            )}
 
             <div className="relative" ref={dropdownRef}>
               <button
@@ -223,15 +227,24 @@ export default function Navbar({
       </header>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#080A10]/95 border-t border-white/10 grid grid-cols-5">
-        {(
-          [
-            { id: 'home', label: 'Home', Icon: Home },
-            { id: 'aviator', label: 'Aviator', Icon: Plane },
-            { id: 'ai', label: 'Analyzer', Icon: BrainCircuit },
-            { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
-            { id: 'profile', label: 'Profile', Icon: User },
-          ] as const
+      <nav
+        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#080A10]/95 border-t border-white/10 grid ${
+          activeView === 'home' ? 'grid-cols-3' : 'grid-cols-5'
+        }`}
+      >
+        {(activeView === 'home'
+          ? ([
+              { id: 'home', label: 'Home', Icon: Home },
+              { id: 'promotions', label: 'Promotions', Icon: Gift },
+              { id: 'profile', label: 'Account', Icon: User },
+            ] as const)
+          : ([
+              { id: 'home', label: 'Home', Icon: Home },
+              { id: 'aviator', label: 'Aviator', Icon: Plane },
+              { id: 'ai', label: 'Analyzer', Icon: BrainCircuit },
+              { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+              { id: 'profile', label: 'Profile', Icon: User },
+            ] as const)
         ).map(({ id, label, Icon }) => {
           const active = activeView === id;
           return (

@@ -18,6 +18,7 @@ import {
   supabaseLoadSessionData,
 } from './lib/supabase.ts';
 import { computeLocalAnalytics, localAviatorEngine } from './lib/localAviatorEngine.ts';
+import { trackPageView } from './lib/siteAnalytics.ts';
 import Navbar from './components/Navbar.tsx';
 import LandingPage from './components/LandingPage.tsx';
 import DashboardView from './components/DashboardView.tsx';
@@ -134,9 +135,17 @@ export default function App() {
       try {
         const sb = await supabaseLoadSessionData();
         if (!sb) {
-          setUser(null);
-          setPayments([]);
-          setWithdrawals([]);
+          // Only clear user if there is also no active verified local fallback account
+          const fallbackUser = getFallbackSessionUser();
+          if (fallbackUser) {
+            setUser(fallbackUser);
+            setPayments(getFallbackPayments(fallbackUser.email));
+            setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
+          } else if (!getSessionToken()) {
+            setUser(null);
+            setPayments([]);
+            setWithdrawals([]);
+          }
           return;
         }
         setUser(sb.user);
@@ -251,6 +260,11 @@ export default function App() {
       }
     }
   }, [refreshUserAccount]);
+
+  // Track live website page views for Admin Website Analytics
+  useEffect(() => {
+    trackPageView(activeView);
+  }, [activeView]);
 
   // Initial bootstrap + Auth subscription (Supabase when configured, otherwise Firebase + cookie session)
   useEffect(() => {
@@ -569,6 +583,10 @@ export default function App() {
         onAuthenticated={async (authenticatedUser) => {
           if (authenticatedUser) {
             setUser(authenticatedUser);
+          }
+          if (activeView === 'home') {
+            setActiveView('dashboard');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }
           await refreshUserAccount();
         }}

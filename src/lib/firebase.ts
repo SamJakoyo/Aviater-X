@@ -3,6 +3,7 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -13,6 +14,8 @@ import {
   isSupabaseConfigured,
   supabaseLogin,
   supabaseRegister,
+  supabaseResendConfirmation,
+  supabaseResetPassword,
   supabaseSignInWithGoogle,
   supabaseSignOut,
 } from './supabase.ts';
@@ -445,7 +448,7 @@ async function fallbackLoginStaticHost(params: {
   const accounts = readStaticAccounts();
   const stored = accounts[email];
 
-  // 1. Check verified PBKDF2 account first so users who registered via email/password always sign in cleanly
+  // 1. Check verified PBKDF2 local account first
   if (stored) {
     const { hash } = await hashPasswordClient(params.password, stored.passwordSalt);
     if (hash === stored.passwordHash) {
@@ -458,18 +461,20 @@ async function fallbackLoginStaticHost(params: {
       setSessionToken(token);
       return { token, user: stored.user };
     }
-    throw new Error('Invalid email or password.');
+    // Do not return yet: password may have been reset or updated in Firebase Auth on another device
   }
 
-  // 2. Fallback to Firebase Auth email/password if created on another device
+  // 2. Verify against Firebase Auth email/password (supports cross-device accounts & password resets)
   try {
     const cred = await signInWithEmailAndPassword(auth, email, params.password);
     const token = await cred.user.getIdToken();
-    const profile = buildFallbackProfile({
-      uid: cred.user.uid,
-      email,
-      displayName: cred.user.displayName || undefined,
-    });
+    const profile = stored
+      ? { ...stored.user, uid: cred.user.uid, email }
+      : buildFallbackProfile({
+          uid: cred.user.uid,
+          email,
+          displayName: cred.user.displayName || undefined,
+        });
     const { salt, hash } = await hashPasswordClient(params.password);
     accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
     writeStaticAccounts(accounts);
@@ -574,17 +579,96 @@ export async function loginWithEmail(params: {
   email: string;
   password: string;
 }): Promise<{ token: string; user: UserProfile }> {
+  const email = params.email.trim().toLowerCase();
   if (isSupabaseConfigured) {
-    const result = await supabaseLogin(params);
-    setSessionToken(result.token);
-    return result;
+    try {
+      const result = await supabaseLogin({ email, password: params.password });
+      setSessionToken(result.token);
+      return result;
+    } catch (sbErr) {
+      const msg = sbErr instanceof Error ? sbErr.message : '';
+      // If Supabase specifically says email is unconfirmed, surface that immediately so user can resend confirmation
+      if (msg.toLowerCase().includes('email not confirmed')) {
+        throw sbErr;
+      }
+      // Otherwise check if an existing verified account was created via Firebase Auth or local PBKDF2 prior to Supabase setup
+      try {
+        return await fallbackLoginStaticHost({ email, password: params.password });
+      } catch {
+        throw sbErr;
+      }
+    }
   }
-  return postAuthJson(
-    '/api/auth/login',
-    params,
-    'Sign in failed. Please check your credentials.',
-    () => fallbackLoginStaticHost(params),
-  );
+
+  try {
+    return await postAuthJson(
+      '/api/auth/login',
+      { email, password: params.password },
+      'Sign in failed. Please check your credentials.',
+      () => fallbackLoginStaticHost({ email, password: params.password }),
+    );
+  } catch (serverErr) {
+    // If the user's account was created in Firebase Auth (e.g. from another deployment), verify via Firebase and sync session
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, params.password);
+      const idToken = await cred.user.getIdToken();
+      const syncRes = await fetch('/api/auth/firebase-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: '{}',
+      });
+      const { parsed, rawText } = await parseJsonSafe<{ token?: string; user?: UserProfile }>(syncRes);
+      if (isStaticHost404(syncRes, rawText, parsed as Record<string, unknown> | null)) {
+        return await fallbackLoginStaticHost({ email, password: params.password });
+      }
+      if (syncRes.ok && parsed?.token && parsed?.user) {
+        setSessionToken(parsed.token);
+        return { token: parsed.token, user: parsed.user };
+      }
+    } catch {
+      // Firebase Auth also rejected credentials; preserve the original clear server error
+    }
+    throw serverErr;
+  }
+}
+
+export async function requestPasswordReset(email: string): Promise<string> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !normalized.includes('@')) {
+    throw new Error('Enter your email address first.');
+  }
+  if (isSupabaseConfigured) {
+    await supabaseResetPassword(normalized);
+    return `Password reset link sent to ${normalized}. Check your inbox and spam folder.`;
+  }
+  try {
+    await sendPasswordResetEmail(auth, normalized);
+    return `Password reset link sent to ${normalized}. Check your inbox and spam folder.`;
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/user-not-found') {
+      throw new Error('No email/password account found for this address. Try Create Account instead.');
+    }
+    throw new Error('Unable to send a reset email right now. Please check your email address or contact support.');
+  }
+}
+
+export async function resendConfirmationEmail(email: string): Promise<string> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !normalized.includes('@')) {
+    throw new Error('Enter your email address first.');
+  }
+  if (isSupabaseConfigured) {
+    await supabaseResendConfirmation(normalized);
+    return `Confirmation email re-sent to ${normalized}. Open the link in your inbox, then sign in.`;
+  }
+  return 'Your account does not require email confirmation.';
 }
 
 export async function logOut(): Promise<void> {
