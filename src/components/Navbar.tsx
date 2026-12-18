@@ -203,8 +203,22 @@ export default function Navbar({
             </div>
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Owner-Only Admin shortcut + Primary Action */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => go('admin')}
+                className={`px-3 py-2 text-xs sm:text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer ${
+                  activeView === 'admin'
+                    ? 'bg-[#F12E3B] border-[#F12E3B] text-white'
+                    : 'bg-[#F12E3B]/15 border-[#F12E3B]/40 text-[#FF6B75] hover:bg-[#F12E3B]/25 hover:text-white'
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>Admin Panel</span>
+              </button>
+            )}
             {user ? (
               <button
                 type="button"

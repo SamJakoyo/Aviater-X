@@ -10,10 +10,12 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SESSION_SECRET =
   process.env['SESSION_SECRET'] ||
-  (process.env['SUPABASE_SERVICE_ROLE_KEY']
+  (process.env['SUPABASE_SERVICE_ROLE_KEY'] || process.env['VERCEL_PROJECT_ID']
     ? crypto
         .createHash('sha256')
-        .update(`avx-vercel-session:${process.env['SUPABASE_SERVICE_ROLE_KEY']}`)
+        .update(
+          `avx-vercel-session:${process.env['SUPABASE_SERVICE_ROLE_KEY'] || ''}:${process.env['VERCEL_PROJECT_ID'] || ''}`,
+        )
         .digest('hex')
     : crypto.randomBytes(32).toString('hex'));
 
@@ -668,7 +670,7 @@ app.post('/api/auth/register', async (req, res) => {
         });
         const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
         setSessionCookie(res, sessionTok);
-        res.status(201).json({ token: sessionTok, user });
+        res.status(201).json({ token: data.idToken || sessionTok, user });
         return;
       }
       const errMsg = data.error?.message || '';
@@ -726,6 +728,7 @@ app.post('/api/auth/login', async (req, res) => {
       );
       const data = (await resp.json()) as {
         localId?: string;
+        idToken?: string;
         displayName?: string;
         error?: { message?: string };
       };
@@ -738,7 +741,7 @@ app.post('/api/auth/login', async (req, res) => {
         });
         const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
         setSessionCookie(res, sessionTok);
-        res.json({ token: sessionTok, user });
+        res.json({ token: data.idToken || sessionTok, user });
         return;
       }
     } catch {

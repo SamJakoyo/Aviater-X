@@ -27,6 +27,7 @@ import {
   authFetch,
   extractErrorMessage,
   getFallbackAdminRecords,
+  getSessionToken,
   isOwnerAdmin,
   isStaticHost404,
   parseJsonSafe,
@@ -326,7 +327,14 @@ export default function AdminControlCenter({
     try {
       const res = await authFetch('/api/admin/overview');
       const { parsed: json, rawText } = await parseJsonSafe<AdminOverviewData & { error?: unknown }>(res);
-      if (isStaticHost404(res, rawText, json as Record<string, unknown> | null)) {
+      const token = getSessionToken();
+      const isLocalVerifiedOwnerSession =
+        isOwnerAdmin(user) && (!token || token.startsWith('static_'));
+
+      if (
+        isStaticHost404(res, rawText, json as Record<string, unknown> | null) ||
+        (res.status === 401 && isLocalVerifiedOwnerSession)
+      ) {
         const fallback = await buildFallbackOverview();
         setStaticMode(true);
         setData(fallback);
@@ -376,7 +384,7 @@ export default function AdminControlCenter({
   useEffect(() => {
     void fetchOverview();
     void runCheckup();
-  }, [user?.email]);
+  }, [user?.email, user?.uid]);
 
   useEffect(() => {
     if (!autoCheck) return;

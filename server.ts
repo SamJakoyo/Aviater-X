@@ -151,11 +151,17 @@ async function resolveAdminUser(req: AuthRequest, allowedRoles?: string[]) {
     avatarUrl: req.user.picture,
   });
   if (userRow.email.trim().toLowerCase() !== OWNER_ADMIN_EMAIL) return null;
-  if (!ADMIN_ROLES.has(userRow.role)) return null;
-  if (allowedRoles && userRow.role !== 'SUPER_ADMIN' && !allowedRoles.includes(userRow.role)) {
+  const effectiveUser =
+    userRow.role === 'SUPER_ADMIN' ? userRow : { ...userRow, role: 'SUPER_ADMIN' as const };
+  if (!ADMIN_ROLES.has(effectiveUser.role)) return null;
+  if (
+    allowedRoles &&
+    effectiveUser.role !== 'SUPER_ADMIN' &&
+    !allowedRoles.includes(effectiveUser.role)
+  ) {
     return null;
   }
-  return userRow;
+  return effectiveUser;
 }
 
 async function startServer() {
