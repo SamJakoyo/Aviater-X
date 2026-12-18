@@ -89,10 +89,21 @@ export function isStaticHost404(
   rawText: string,
   parsed: Record<string, unknown> | null,
 ): boolean {
-  if (res.status !== 404) return false;
   if (parsed && parsed.error === 'API endpoint not found.') {
     return false;
   }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const trimmed = rawText.trimStart().toLowerCase();
+  const isHtmlShell =
+    !parsed &&
+    (contentType.includes('text/html') ||
+      trimmed.startsWith('<!doctype html') ||
+      trimmed.startsWith('<html'));
+
+  if (isHtmlShell || res.status === 405) {
+    return true;
+  }
+  if (res.status !== 404) return false;
   const combined = `${rawText} ${extractErrorMessage(parsed?.error ?? parsed?.message, '')}`.toLowerCase();
   return (
     combined.includes('page could not be found') ||

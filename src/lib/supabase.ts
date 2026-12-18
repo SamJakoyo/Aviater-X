@@ -1,8 +1,24 @@
 import { createClient, type SupabaseClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
 import type { AdminRole, PaymentTx, UserProfile, WithdrawalRecord } from '../types.ts';
 
-const rawUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-const rawAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+declare const __SUPABASE_PUBLIC_URL__: string;
+declare const __SUPABASE_PUBLIC_ANON_KEY__: string;
+
+const env = import.meta.env as Record<string, string | undefined>;
+const rawUrl = (
+  env.VITE_SUPABASE_URL ||
+  env.NEXT_PUBLIC_SUPABASE_URL ||
+  (typeof __SUPABASE_PUBLIC_URL__ !== 'undefined' ? __SUPABASE_PUBLIC_URL__ : '') ||
+  ''
+).trim();
+const rawAnonKey = (
+  env.VITE_SUPABASE_ANON_KEY ||
+  env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  (typeof __SUPABASE_PUBLIC_ANON_KEY__ !== 'undefined' ? __SUPABASE_PUBLIC_ANON_KEY__ : '') ||
+  ''
+).trim();
 
 function isValidHttpsUrl(val: string): boolean {
   try {
