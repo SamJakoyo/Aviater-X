@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Volume2,
+  Volume1,
   VolumeX,
+  SlidersHorizontal,
   Maximize2,
   Minimize2,
   ShieldCheck,
@@ -465,7 +467,10 @@ export default function AviatorGameView({
   guestId,
 }: AviatorGameViewProps) {
   const [accountType, setAccountType] = useState<'DEMO' | 'SANDBOX_CASH'>('DEMO');
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(() => soundEngine.muted);
+  const [audioVolume, setAudioVolume] = useState(() => Math.round(soundEngine.volume * 100));
+  const [engineAudioEnabled, setEngineAudioEnabled] = useState(() => soundEngine.engineEnabled);
+  const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'all' | 'previous' | 'top' | 'chat'>('all');
   const [topMetric, setTopMetric] = useState<'x' | 'win' | 'rounds'>('x');
@@ -514,10 +519,15 @@ export default function AviatorGameView({
   }, [aviator.roundNumber, aviator.recentCrashes]);
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const audioMenuRef = useRef<HTMLDivElement | null>(null);
   const prevPhaseRef = useRef(aviator.phase);
   const lastBetsRef = useRef<ActiveRoundBet[]>([]);
   const autoTriggeredRoundRef = useRef<Record<1 | 2, number>>({ 1: 0, 2: 0 });
   const announcedWinIdsRef = useRef<Set<string>>(new Set());
+  const lastTickMultRef = useRef<number>(1.0);
+  const reachedMilestonesRef = useRef<Set<number>>(new Set());
+  const lastCountdownSecRef = useRef<number | null>(null);
+  const audioRoundRef = useRef<number>(aviator.roundNumber);
 
   const [slots, setSlots] = useState<Record<1 | 2, SlotControlState>>({
     1: {
@@ -612,29 +622,100 @@ export default function AviatorGameView({
     [user],
   );
 
+  // Stop continuous flight engine cleanly when leaving the Aviator game view
+  useEffect(() => {
+    return () => {
+      soundEngine.stopFlightEngine(true);
+    };
+  }, []);
+
+  // Close audio mixer popover when clicking outside
+  useEffect(() => {
+    if (!showAudioMenu) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (audioMenuRef.current && !audioMenuRef.current.contains(event.target as Node)) {
+        setShowAudioMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [showAudioMenu]);
+
   // Track previous round bets for the "Previous" tab & play audio cues on phase change
   useEffect(() => {
     if (aviator.bets.length > 0) {
       lastBetsRef.current = aviator.bets;
     }
     if (prevPhaseRef.current !== aviator.phase) {
-      if (aviator.phase === 'FLYING') soundEngine.playTakeoff();
+      if (aviator.phase === 'FLYING') {
+        lastTickMultRef.current = 1.0;
+        reachedMilestonesRef.current.clear();
+        lastCountdownSecRef.current = null;
+        soundEngine.playTakeoff();
+      }
       if (aviator.phase === 'CRASHED') {
-        soundEngine.playCrash();
+        soundEngine.playCrash(aviator.multiplier);
         setPreviousRoundCache({
           crashMultiplier: aviator.multiplier,
           bets: [...(aviator.bets.length > 0 ? aviator.bets : lastBetsRef.current)],
         });
       }
-      if (aviator.phase === 'BETTING' && localAviatorEngine.isRunning()) {
-        const prevLocal = localAviatorEngine.getPreviousRound();
-        if (prevLocal.bets.length > 0) {
-          setPreviousRoundCache(prevLocal);
+      if (aviator.phase === 'BETTING') {
+        soundEngine.stopFlightEngine(false);
+        lastCountdownSecRef.current = null;
+        if (localAviatorEngine.isRunning()) {
+          const prevLocal = localAviatorEngine.getPreviousRound();
+          if (prevLocal.bets.length > 0) {
+            setPreviousRoundCache(prevLocal);
+          }
         }
       }
       prevPhaseRef.current = aviator.phase;
     }
   }, [aviator.phase, aviator.multiplier, aviator.bets]);
+
+  // Drive flight engine pitch scaling, ascending multiplier clicks, tier milestone chimes, and takeoff countdown ticks
+  useEffect(() => {
+    if (audioRoundRef.current !== aviator.roundNumber) {
+      audioRoundRef.current = aviator.roundNumber;
+      lastTickMultRef.current = 1.0;
+      reachedMilestonesRef.current.clear();
+      lastCountdownSecRef.current = null;
+    }
+
+    if (aviator.phase === 'FLYING') {
+      const m = aviator.multiplier;
+      soundEngine.updateFlightEngine(m);
+
+      const milestones = [2, 5, 10, 25, 50, 100];
+      let hitMilestone = false;
+      for (const target of milestones) {
+        if (m >= target && !reachedMilestonesRef.current.has(target)) {
+          reachedMilestonesRef.current.add(target);
+          soundEngine.playMultiplierTick(m, true);
+          lastTickMultRef.current = m;
+          hitMilestone = true;
+        }
+      }
+
+      if (!hitMilestone && m > 1.01) {
+        const step = m < 2 ? 0.1 : m < 5 ? 0.25 : m < 10 ? 0.5 : 1.0;
+        if (m - lastTickMultRef.current >= step) {
+          lastTickMultRef.current = m;
+          soundEngine.playMultiplierTick(m, false);
+        }
+      }
+    } else if (aviator.phase === 'BETTING') {
+      const ms = aviator.countdownMs;
+      if (ms > 0 && ms <= 3000) {
+        const sec = Math.ceil(ms / 1000);
+        if (sec >= 1 && sec <= 3 && lastCountdownSecRef.current !== sec) {
+          lastCountdownSecRef.current = sec;
+          soundEngine.playCountdownTick(sec);
+        }
+      }
+    }
+  }, [aviator.phase, aviator.multiplier, aviator.countdownMs, aviator.roundNumber]);
 
   // Show cashout toast banner when Auto Cash Out fires on one of the player's bets
   useEffect(() => {
@@ -644,9 +725,10 @@ export default function AviatorGameView({
         const winKey = `${aviator.roundNumber}:${slotNum}`;
         if (!announcedWinIdsRef.current.has(winKey)) {
           announcedWinIdsRef.current.add(winKey);
-          soundEngine.playCashout();
+          const winMult = b.cashoutMultiplier || aviator.multiplier;
+          soundEngine.playCashout(winMult);
           setWinBanner({
-            mult: b.cashoutMultiplier || aviator.multiplier,
+            mult: winMult,
             payout: b.payout,
           });
           setTimeout(() => setWinBanner(null), 3800);
@@ -700,7 +782,7 @@ export default function AviatorGameView({
       }
 
       updateSlot(slot, { submitting: true, queuedNextRound: false });
-      soundEngine.playClick();
+      soundEngine.playBetPlaced();
 
       const resolvedAccount: 'DEMO' | 'SANDBOX_CASH' = user ? accountType : 'DEMO';
       const autoCashoutNum = cfg.autoCashoutEnabled
@@ -898,7 +980,8 @@ export default function AviatorGameView({
           return;
         }
         announcedWinIdsRef.current.add(`${aviator.roundNumber}:${slot}`);
-        soundEngine.playCashout();
+        const cashoutMult = result.bet.cashoutMultiplier || aviator.multiplier;
+        soundEngine.playCashout(cashoutMult);
         if (result.bet.payout > 0) {
           onLocalBalanceChange(result.bet.payout, result.bet.accountType);
         }
@@ -932,7 +1015,8 @@ export default function AviatorGameView({
           return;
         }
         announcedWinIdsRef.current.add(`${aviator.roundNumber}:${slot}`);
-        soundEngine.playCashout();
+        const cashoutMult = result.bet.cashoutMultiplier || aviator.multiplier;
+        soundEngine.playCashout(cashoutMult);
         if (result.bet.payout > 0) {
           onLocalBalanceChange(result.bet.payout, result.bet.accountType);
         }
@@ -948,7 +1032,7 @@ export default function AviatorGameView({
         return;
       }
       announcedWinIdsRef.current.add(`${aviator.roundNumber}:${slot}`);
-      soundEngine.playCashout();
+      soundEngine.playCashout(data.bet.cashoutMultiplier || aviator.multiplier);
       if (!user && data.bet?.payout) {
         onGuestBalanceChange(data.bet.payout);
       } else {
@@ -967,8 +1051,40 @@ export default function AviatorGameView({
   };
 
   const toggleMute = () => {
-    soundEngine.muted = !muted;
-    setMuted(!muted);
+    const nextMuted = !muted;
+    soundEngine.muted = nextMuted;
+    setMuted(nextMuted);
+    if (!nextMuted && engineAudioEnabled && aviator.phase === 'FLYING') {
+      soundEngine.startFlightEngine();
+      soundEngine.updateFlightEngine(aviator.multiplier);
+    }
+  };
+
+  const handleVolumeChange = (nextPct: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(nextPct)));
+    setAudioVolume(clamped);
+    soundEngine.setVolume(clamped / 100);
+    if (clamped === 0) {
+      soundEngine.muted = true;
+      setMuted(true);
+    } else if (muted) {
+      soundEngine.muted = false;
+      setMuted(false);
+      if (engineAudioEnabled && aviator.phase === 'FLYING') {
+        soundEngine.startFlightEngine();
+        soundEngine.updateFlightEngine(aviator.multiplier);
+      }
+    }
+  };
+
+  const handleToggleEngineAudio = () => {
+    const next = !engineAudioEnabled;
+    setEngineAudioEnabled(next);
+    soundEngine.setEngineEnabled(next);
+    if (next && !muted && aviator.phase === 'FLYING') {
+      soundEngine.startFlightEngine();
+      soundEngine.updateFlightEngine(aviator.multiplier);
+    }
   };
 
   const toggleFullscreen = () => {
@@ -1133,15 +1249,134 @@ export default function AviatorGameView({
               <ShieldCheck className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={toggleMute}
-              className="p-1.5 rounded-full bg-[#111214] border border-[#2C2D30] text-[#8E939D] hover:text-white cursor-pointer"
-              title={muted ? 'Unmute audio' : 'Mute audio'}
-              aria-label="Toggle Sound"
-            >
-              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
+            <div ref={audioMenuRef} className="relative flex items-center">
+              <div className="flex items-center rounded-full bg-[#111214] border border-[#2C2D30] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  className={`p-1.5 cursor-pointer transition-colors ${
+                    muted || audioVolume === 0
+                      ? 'text-[#E50539] hover:text-white'
+                      : 'text-[#28A909] hover:text-white'
+                  }`}
+                  title={muted ? 'Unmute audio' : 'Mute audio'}
+                  aria-label="Toggle Sound"
+                >
+                  {muted || audioVolume === 0 ? (
+                    <VolumeX className="w-4 h-4" />
+                  ) : audioVolume < 50 ? (
+                    <Volume1 className="w-4 h-4" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAudioMenu((v) => !v)}
+                  className={`px-1.5 py-1.5 border-l border-[#2C2D30] cursor-pointer transition-colors ${
+                    showAudioMenu ? 'text-white bg-[#23252A]' : 'text-[#8E939D] hover:text-white'
+                  }`}
+                  title="Audio Mixer & Sound Effects"
+                  aria-label="Audio Settings"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {showAudioMenu && (
+                <div className="absolute right-0 top-full mt-2 w-64 rounded-xl bg-[#181A1F] border border-[#2C2D30] shadow-2xl p-3.5 z-50 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-white tracking-wide uppercase">
+                      Cockpit Audio
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAudioMenu(false)}
+                      className="text-[#8E939D] hover:text-white cursor-pointer"
+                      aria-label="Close Audio Settings"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#9CA3AF]">Master Volume</span>
+                      <span className="font-mono font-bold text-white tabular-nums">
+                        {muted ? 'MUTED' : `${audioVolume}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={muted ? 0 : audioVolume}
+                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                      className="w-full accent-[#E50539] cursor-pointer h-1.5 rounded-lg bg-[#2C2D30]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between pt-1 border-t border-[#2C2D30]">
+                    <div>
+                      <p className="text-xs font-semibold text-white">Flight Engine Hum</p>
+                      <p className="text-[10px] text-[#8E939D]">Pitch rises with multiplier</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleEngineAudio}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors cursor-pointer ${
+                        engineAudioEnabled
+                          ? 'bg-[#28A909] text-white'
+                          : 'bg-[#2C2D30] text-[#9CA3AF]'
+                      }`}
+                    >
+                      {engineAudioEnabled ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#2C2D30] space-y-1.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8E939D]">
+                      Preview SFX
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundEngine.playTakeoff();
+                          if (aviator.phase !== 'FLYING') {
+                            setTimeout(() => soundEngine.stopFlightEngine(false), 750);
+                          }
+                        }}
+                        className="px-2 py-1.5 rounded-lg bg-[#111214] hover:bg-[#23252A] border border-[#2C2D30] text-[11px] font-semibold text-[#D1D5DB] cursor-pointer"
+                      >
+                        Takeoff
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.playMultiplierTick(5.0, true)}
+                        className="px-2 py-1.5 rounded-lg bg-[#111214] hover:bg-[#23252A] border border-[#2C2D30] text-[11px] font-semibold text-[#D1D5DB] cursor-pointer"
+                      >
+                        Milestone
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.playCashout(5.5)}
+                        className="px-2 py-1.5 rounded-lg bg-[#111214] hover:bg-[#23252A] border border-[#2C2D30] text-[11px] font-semibold text-[#28A909] cursor-pointer"
+                      >
+                        Cash Out
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.playCrash(3.2)}
+                        className="px-2 py-1.5 rounded-lg bg-[#111214] hover:bg-[#23252A] border border-[#2C2D30] text-[11px] font-semibold text-[#E50539] cursor-pointer"
+                      >
+                        Crash
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
