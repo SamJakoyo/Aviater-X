@@ -61,7 +61,7 @@ export class AviatorEngine {
   private tickInterval: ReturnType<typeof setInterval> | null = null;
   private initialized = false;
   private connectedClients = 0;
-  private hedgingFactor = 3.0; // Admin-controlled house hedging edge (%) between 1.0 and 25.0
+  private hedgingFactor = 25.0; // Admin-controlled house hedging edge (%) between 1.0 and 25.0
   private maxPayoutCapKes = 500000; // Admin-controlled max live round payout exposure cap (KSh)
 
   public attach(server: HttpServer) {

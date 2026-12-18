@@ -7,9 +7,9 @@ import type {
   RecentCrashItem,
 } from '../types.ts';
 
-const HEDGING_STORAGE_KEY = 'avx_admin_hedging_v1';
+const HEDGING_STORAGE_KEY = 'avx_admin_hedging_v2';
 
-function generateCrashMultiplier(hedgingFactorPct = 3.0): number {
+function generateCrashMultiplier(hedgingFactorPct = 25.0): number {
   const edge = Math.max(0.01, Math.min(0.25, hedgingFactorPct / 100));
   const buf = new Uint32Array(1);
   crypto.getRandomValues(buf);
@@ -110,7 +110,7 @@ export function computeLocalAnalytics(recentCrashes: RecentCrashItem[]): Analyti
         slug: 'aviator-x',
         category: 'FLAGSHIP',
         rounds: crashes[0]?.roundNumber ?? 10041,
-        rtp: 97,
+        rtp: 75,
       },
     ],
   };
@@ -220,7 +220,7 @@ class LocalAviatorEngine {
   private onCrash: CrashListener | null = null;
   private onBalanceDelta: BalanceDeltaListener | null = null;
   private onAutoCashout: AutoCashoutListener | null = null;
-  private hedgingFactor = 3.0;
+  private hedgingFactor = 25.0;
   private maxPayoutCapKes = 500000;
 
   constructor() {

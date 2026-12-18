@@ -218,7 +218,7 @@ export default function AdminControlCenter({
   const [androidVersionDraft, setAndroidVersionDraft] = useState('1.4.0-demo');
 
   // Admin-only Aviator Hedging Factor draft
-  const [hedgingFactorDraft, setHedgingFactorDraft] = useState<number>(3.0);
+  const [hedgingFactorDraft, setHedgingFactorDraft] = useState<number>(25.0);
   const [maxPayoutCapDraft, setMaxPayoutCapDraft] = useState<string>('500000');
   const [savingHedging, setSavingHedging] = useState(false);
 
@@ -2190,7 +2190,8 @@ export default function AdminControlCenter({
                         { label: 'Standard (3%)', val: 3.0 },
                         { label: 'Medium (7%)', val: 7.0 },
                         { label: 'High (12%)', val: 12.0 },
-                        { label: 'Max Hedge (20%)', val: 20.0 },
+                        { label: '20% Hedge', val: 20.0 },
+                        { label: 'Max Hedge (25%)', val: 25.0 },
                       ].map((preset) => (
                         <button
                           key={preset.val}

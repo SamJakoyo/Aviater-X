@@ -846,7 +846,7 @@ function buildDefaultUserProfile(identity: VerifiedIdentity): ApiUserProfile {
 }
 
 // Deterministic provably-fair round history derived from SHA-256 time slots
-let runtimeHedgingFactor = 3.0;
+let runtimeHedgingFactor = 25.0;
 let runtimeMaxPayoutCapKes = 500000;
 
 function deriveCrashFromRound(roundNum: number): {

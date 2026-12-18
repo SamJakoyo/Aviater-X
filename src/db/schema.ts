@@ -53,7 +53,7 @@ export const games = pgTable(
     tagline: text('tagline').notNull(),
     description: text('description').notNull(),
     status: text('status').notNull().default('ACTIVE'), // ACTIVE | INACTIVE
-    rtpPercent: doublePrecision('rtp_percent').notNull().default(97.0),
+    rtpPercent: doublePrecision('rtp_percent').notNull().default(75.0),
     minStake: doublePrecision('min_stake').notNull().default(10),
     maxStake: doublePrecision('max_stake').notNull().default(50000),
     accentHex: text('accent_hex').notNull().default('#F12E3B'),
@@ -248,7 +248,7 @@ export const complianceSettings = pgTable('compliance_settings', {
   welcomePromoEnabled: boolean('welcome_promo_enabled').notNull().default(false),
   referralPromoEnabled: boolean('referral_promo_enabled').notNull().default(false),
   aiAssistantEnabled: boolean('ai_assistant_enabled').notNull().default(true),
-  hedgingFactor: doublePrecision('hedging_factor').notNull().default(3.0),
+  hedgingFactor: doublePrecision('hedging_factor').notNull().default(25.0),
   maxPayoutCapKes: doublePrecision('max_payout_cap_kes').notNull().default(500000),
   allowedJurisdictions: jsonb('allowed_jurisdictions').$type<string[]>().default(['KE']),
   minAge: integer('min_age').notNull().default(18),

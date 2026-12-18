@@ -46,7 +46,7 @@ async function runSeed(): Promise<void> {
           description:
             'Server-authoritative 3D aviation multiplier flight with dual bet panels, live multiplayer board, provably fair hashes, and auto-cashout.',
           status: 'ACTIVE',
-          rtpPercent: 97.0,
+          rtpPercent: 75.0,
           minStake: 10,
           maxStake: 50000,
           accentHex: '#F12E3B',
@@ -239,6 +239,8 @@ async function runSeed(): Promise<void> {
         welcomePromoEnabled: false,
         referralPromoEnabled: false,
         aiAssistantEnabled: true,
+        hedgingFactor: 25.0,
+        maxPayoutCapKes: 500000,
         allowedJurisdictions: ['KE'],
         minAge: 18,
         updatedBy: 'system',
