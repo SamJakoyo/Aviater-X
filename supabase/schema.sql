@@ -73,9 +73,13 @@ declare
   v_phone text := nullif(trim(new.raw_user_meta_data->>'phone'), '');
   v_role text := case when v_email = 'samjakoyo26@gmail.com' then 'SUPER_ADMIN' else 'USER' end;
   v_ref text := 'AVX-' || upper(substr(replace(new.id::text, '-', ''), 1, 6));
+  v_referred_by text := nullif(upper(trim(coalesce(new.raw_user_meta_data->>'referred_by_code', ''))), '');
 begin
-  insert into public.profiles (id, email, display_name, phone, role, referral_code)
-  values (new.id, v_email, v_name, v_phone, v_role, v_ref)
+  if v_referred_by = v_ref or not exists (select 1 from public.profiles where referral_code = v_referred_by) then
+    v_referred_by := null;
+  end if;
+  insert into public.profiles (id, email, display_name, phone, role, referral_code, referred_by_code)
+  values (new.id, v_email, v_name, v_phone, v_role, v_ref, v_referred_by)
   on conflict (id) do nothing;
   return new;
 end;
@@ -325,4 +329,79 @@ begin
   return jsonb_build_object('id', v_row.id, 'status', v_row.status);
 end;
 $$;
+
+-- 9. REFERRAL ATTRIBUTION & CLIENT DEPOSIT REVENUE RPCs
+create or replace function public.apply_referral_code(p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_code text := upper(trim(coalesce(p_code, '')));
+  v_me public.profiles;
+  v_inviter public.profiles;
+begin
+  if v_uid is null then
+    raise exception 'Unauthorized: Sign in required.';
+  end if;
+  if v_code !~ '^[A-Z0-9-]{4,24}$' then
+    raise exception 'Enter a valid referral code.';
+  end if;
+
+  select * into v_me from public.profiles where id = v_uid;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+  if v_me.referred_by_code is not null then
+    raise exception 'A referral code has already been linked to your account.';
+  end if;
+  if upper(v_me.referral_code) = v_code then
+    raise exception 'Self-referral is not allowed.';
+  end if;
+
+  select * into v_inviter from public.profiles where upper(referral_code) = v_code;
+  if not found then
+    raise exception 'Referral code not found.';
+  end if;
+
+  update public.profiles
+     set referred_by_code = v_inviter.referral_code,
+         updated_at = now()
+   where id = v_uid;
+
+  return jsonb_build_object('ok', true, 'referralCode', v_inviter.referral_code);
+end;
+$$;
+
+create or replace function public.get_my_referrals()
+returns table (
+  referred_id uuid,
+  referred_name text,
+  referred_email text,
+  created_at timestamptz,
+  total_deposited_kes double precision
+)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with me as (
+    select id, referral_code from public.profiles where id = auth.uid()
+  )
+  select
+    p.id as referred_id,
+    p.display_name as referred_name,
+    p.email as referred_email,
+    p.created_at,
+    coalesce(sum(case when d.status = 'COMPLETED' then d.amount_kes else 0 end), 0)::double precision as total_deposited_kes
+  from public.profiles p
+  join me on upper(p.referred_by_code) = upper(me.referral_code) and p.id <> me.id
+  left join public.mpesa_deposits d on d.user_id = p.id
+  group by p.id, p.display_name, p.email, p.created_at
+  order by p.created_at desc;
+$$;
+
 

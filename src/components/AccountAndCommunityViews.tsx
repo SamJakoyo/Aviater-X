@@ -2,13 +2,15 @@ import { useState } from 'react';
 import {
   Copy,
   Check,
-  ShieldAlert,
   Share2,
   Bell,
   LogOut,
   RefreshCw,
   Download,
   Lock,
+  Users,
+  UserCheck,
+  Wallet,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type {
@@ -19,6 +21,8 @@ import type {
   NotificationItem,
   PaymentTx,
   PromoCampaign,
+  ReferralSummary,
+  ReferredClientItem,
   UserProfile,
 } from '../types.ts';
 
@@ -29,15 +33,8 @@ interface AccountViewsProps {
   payments: PaymentTx[];
   ledger: LedgerEntry[];
   notifications: NotificationItem[];
-  referralsList: {
-    id: number;
-    status: string;
-    fraudRiskScore: number;
-    rewardAmountKes: number;
-    createdAt: string;
-    referredEmail: string;
-    referredName: string;
-  }[];
+  referralsList: ReferredClientItem[];
+  referralSummary: ReferralSummary;
   promotions: PromoCampaign[];
   compliance: ComplianceConfig | null;
   onSignIn: () => void;
@@ -55,6 +52,7 @@ export default function AccountAndCommunityViews({
   ledger,
   notifications,
   referralsList,
+  referralSummary,
   promotions,
   compliance,
   onSignIn,
@@ -442,14 +440,7 @@ export default function AccountAndCommunityViews({
                 Referral Management Dashboard
               </h1>
               <p className="text-sm text-[#9299A6] mt-1">
-                Unique referral attribution links, social sharing, and automated anti-fraud screening.
-              </p>
-            </div>
-
-            <div className="p-4 rounded-lg bg-[#141720] border border-white/10 flex items-start gap-3 text-xs text-[#C5CAD3]">
-              <ShieldAlert className="w-4 h-4 text-[#F12E3B] shrink-0 mt-0.5" />
-              <p>
-                Referral reward payouts (proposed 100% mutual credit after qualifying first deposit) remain disabled until regulatory approval. Self-referrals, duplicate accounts, and duplicate payment methods are automatically flagged for manual administrator review.
+                Share your link and track clients who join and deposit.
               </p>
             </div>
 
@@ -465,99 +456,167 @@ export default function AccountAndCommunityViews({
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <div className="lg:col-span-7 p-6 rounded-xl bg-[#141720] border border-white/10 space-y-5">
-                  <div>
-                    <div className="text-xs text-[#9299A6]">Your Unique Referral Code</div>
-                    <div className="font-mono font-bold text-2xl text-white mt-1">
-                      {user.referralCode}
+              <div className="space-y-6">
+                {/* Performance Summary Cards (Joined, Deposited Clients, Client Revenue) */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-[#9299A6]">
+                      <span>Joined via Your Link</span>
+                      <Users className="w-4 h-4 text-[#9299A6]" />
                     </div>
+                    <div className="font-mono font-bold text-3xl text-white tabular-nums">
+                      {referralSummary.totalJoined.toLocaleString()}
+                    </div>
+                    <div className="text-[11px] text-[#9299A6]">Total referred signups</div>
                   </div>
 
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      value={referralUrl}
-                      className="flex-1 px-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-md font-mono text-xs text-[#C5CAD3]"
-                    />
-                    <button
-                      type="button"
-                      onClick={copyRefLink}
-                      className="px-4 py-2.5 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-xs font-semibold rounded-md flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                      <span>{copied ? 'Copied' : 'Copy Link'}</span>
-                    </button>
+                  <div className="p-5 rounded-xl bg-[#141720] border border-white/10 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-[#9299A6]">
+                      <span>Joined &amp; Deposited</span>
+                      <UserCheck className="w-4 h-4 text-[#28A909]" />
+                    </div>
+                    <div className="font-mono font-bold text-3xl text-white tabular-nums">
+                      {referralSummary.depositedClientsCount.toLocaleString()}
+                    </div>
+                    <div className="text-[11px] text-[#9299A6]">Clients who have deposited</div>
                   </div>
 
-                  <div className="flex flex-wrap gap-2.5 pt-2">
-                    {[
-                      {
-                        name: 'WhatsApp',
-                        href: `https://wa.me/?text=${encodeURIComponent(`Join me on AVIATOR X (Demo & Analytics): ${referralUrl}`)}`,
-                      },
-                      {
-                        name: 'Telegram',
-                        href: `https://t.me/share/url?url=${encodeURIComponent(referralUrl)}&text=${encodeURIComponent('Explore AVIATOR X')}`,
-                      },
-                      {
-                        name: 'Facebook',
-                        href: `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(referralUrl)}`,
-                      },
-                    ].map((net) => (
-                      <a
-                        key={net.name}
-                        href={net.href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-4 py-2 bg-[#080A10] hover:bg-white/10 border border-white/10 rounded-md text-xs font-medium text-[#C5CAD3] flex items-center gap-1.5"
-                      >
-                        <Share2 className="w-3.5 h-3.5" />
-                        <span>Share on {net.name}</span>
-                      </a>
-                    ))}
+                  <div className="p-5 rounded-xl bg-[#141720] border border-[#28A909]/35 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-[#9299A6]">
+                      <span>Client Revenue</span>
+                      <Wallet className="w-4 h-4 text-[#28A909]" />
+                    </div>
+                    <div className="font-mono font-bold text-3xl text-[#28A909] tabular-nums">
+                      KSh{' '}
+                      {referralSummary.influencerRevenueKes.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </div>
+                    <div className="text-[11px] text-[#9299A6]">From deposited clients</div>
                   </div>
                 </div>
 
-                <div className="lg:col-span-5 p-6 rounded-xl bg-[#141720] border border-white/10 space-y-4">
-                  <h2 className="font-display font-bold text-lg text-white">Have a Referral Code?</h2>
-                  {user.referredByCode ? (
-                    <div className="text-xs text-[#C5CAD3]">
-                      Linked to inviter code: <span className="font-mono font-bold text-white">{user.referredByCode}</span>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-7 p-6 rounded-xl bg-[#141720] border border-white/10 space-y-5">
+                    <div>
+                      <div className="text-xs text-[#9299A6]">Your Unique Referral Code</div>
+                      <div className="font-mono font-bold text-2xl text-white mt-1">
+                        {user.referralCode}
+                      </div>
                     </div>
-                  ) : (
-                    <form onSubmit={handleApplyReferral} className="space-y-3">
+
+                    <div className="flex gap-2">
                       <input
                         type="text"
-                        value={refInput}
-                        onChange={(e) => setRefInput(e.target.value)}
-                        placeholder="Enter AVX-XXXXXX"
-                        className="w-full px-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white uppercase"
+                        readOnly
+                        value={referralUrl}
+                        className="flex-1 px-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-md font-mono text-xs text-[#C5CAD3]"
                       />
                       <button
-                        type="submit"
-                        className="w-full py-2.5 bg-white/10 hover:bg-white/15 text-white text-xs font-semibold rounded-md cursor-pointer"
+                        type="button"
+                        onClick={copyRefLink}
+                        className="px-4 py-2.5 bg-[#F12E3B] hover:bg-[#D9202D] text-white text-xs font-semibold rounded-md flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
-                        Link Referral Code
+                        {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                        <span>{copied ? 'Copied' : 'Copy Link'}</span>
                       </button>
-                    </form>
-                  )}
-
-                  <div className="pt-4 border-t border-white/10 space-y-2">
-                    <div className="text-xs font-semibold text-white">
-                      Your Invited Pilots ({referralsList.length})
                     </div>
-                    {referralsList.length === 0 ? (
-                      <div className="text-xs text-[#9299A6]">No referred registrations yet.</div>
+
+                    <div className="flex flex-wrap gap-2.5 pt-2">
+                      {[
+                        {
+                          name: 'WhatsApp',
+                          href: `https://wa.me/?text=${encodeURIComponent(`Join me on AVIATOR X: ${referralUrl}`)}`,
+                        },
+                        {
+                          name: 'Telegram',
+                          href: `https://t.me/share/url?url=${encodeURIComponent(referralUrl)}&text=${encodeURIComponent('Join AVIATOR X')}`,
+                        },
+                        {
+                          name: 'Facebook',
+                          href: `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(referralUrl)}`,
+                        },
+                      ].map((net) => (
+                        <a
+                          key={net.name}
+                          href={net.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-4 py-2 bg-[#080A10] hover:bg-white/10 border border-white/10 rounded-md text-xs font-medium text-[#C5CAD3] flex items-center gap-1.5"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          <span>Share on {net.name}</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5 p-6 rounded-xl bg-[#141720] border border-white/10 space-y-4">
+                    <h2 className="font-display font-bold text-lg text-white">Have a Referral Code?</h2>
+                    {user.referredByCode ? (
+                      <div className="text-xs text-[#C5CAD3]">
+                        Linked to inviter code:{' '}
+                        <span className="font-mono font-bold text-white">{user.referredByCode}</span>
+                      </div>
                     ) : (
-                      referralsList.map((r) => (
-                        <div key={r.id} className="flex justify-between text-xs py-1.5 border-b border-white/5">
-                          <span className="text-[#C5CAD3]">{r.referredName}</span>
-                          <span className="font-mono text-[#9299A6]">{r.status}</span>
-                        </div>
-                      ))
+                      <form onSubmit={handleApplyReferral} className="space-y-3">
+                        <input
+                          type="text"
+                          value={refInput}
+                          onChange={(e) => setRefInput(e.target.value)}
+                          placeholder="Enter AVX-XXXXXX"
+                          className="w-full px-3.5 py-2.5 bg-[#080A10] border border-white/15 rounded-md font-mono text-sm text-white uppercase"
+                        />
+                        <button
+                          type="submit"
+                          className="w-full py-2.5 bg-white/10 hover:bg-white/15 text-white text-xs font-semibold rounded-md cursor-pointer"
+                        >
+                          Link Referral Code
+                        </button>
+                      </form>
                     )}
+
+                    <div className="pt-4 border-t border-white/10 space-y-2">
+                      <div className="flex items-center justify-between text-xs font-semibold text-white">
+                        <span>Your Clients ({referralsList.length})</span>
+                        <span className="text-[#28A909] font-mono">
+                          {referralSummary.depositedClientsCount} Deposited
+                        </span>
+                      </div>
+                      {referralsList.length === 0 ? (
+                        <div className="text-xs text-[#9299A6]">No referred registrations yet.</div>
+                      ) : (
+                        <div className="max-h-60 overflow-y-auto divide-y divide-white/5">
+                          {referralsList.map((r) => (
+                            <div
+                              key={r.id}
+                              className="flex items-center justify-between gap-2 text-xs py-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-white font-medium truncate">{r.referredName}</div>
+                                <div className="text-[11px] text-[#9299A6]">
+                                  {r.hasDeposited ? 'Deposited' : 'Joined'}
+                                </div>
+                              </div>
+                              <div className="text-right font-mono tabular-nums shrink-0">
+                                {r.hasDeposited ? (
+                                  <span className="text-[#28A909] font-semibold">
+                                    +KSh{' '}
+                                    {r.revenueEarnedKes.toLocaleString(undefined, {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </span>
+                                ) : (
+                                  <span className="text-[#9299A6]">—</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

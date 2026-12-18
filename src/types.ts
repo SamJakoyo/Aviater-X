@@ -250,3 +250,51 @@ export interface NextOddPrediction {
   source: 'AI' | 'STATISTICAL';
   feedLabel?: string;
 }
+
+export interface ReferredClientItem {
+  id: number;
+  status: string;
+  fraudRiskScore: number;
+  rewardAmountKes: number;
+  createdAt: string;
+  referredEmail: string;
+  referredName: string;
+  hasDeposited: boolean;
+  totalDepositedKes: number;
+  revenueEarnedKes: number;
+}
+
+export interface ReferralSummary {
+  totalJoined: number;
+  depositedClientsCount: number;
+  totalClientDepositsKes: number;
+  influencerRevenueKes: number;
+}
+
+export interface AdminInfluencerSummary {
+  referrerId: number;
+  referrerUid: string;
+  referrerName: string;
+  referrerEmail: string;
+  referralCode: string;
+  totalJoined: number;
+  depositedClientsCount: number;
+  totalClientDepositsKes: number;
+  influencerRevenueKes: number;
+}
+
+export interface AdminReferralClientRecord {
+  id: number;
+  referralCode: string;
+  referrerName: string;
+  referrerEmail: string;
+  referredName: string;
+  referredEmail: string;
+  status: string;
+  fraudRiskScore: number;
+  hasDeposited: boolean;
+  totalDepositedKes: number;
+  influencerRevenueKes: number;
+  createdAt: string;
+}
+

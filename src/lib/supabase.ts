@@ -1,5 +1,16 @@
 import { createClient, type SupabaseClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
-import type { AdminRole, PaymentTx, UserProfile, WithdrawalRecord } from '../types.ts';
+import type {
+  AdminInfluencerSummary,
+  AdminReferralClientRecord,
+  AdminRole,
+  PaymentTx,
+  ReferralSummary,
+  ReferredClientItem,
+  UserProfile,
+  WithdrawalRecord,
+} from '../types.ts';
+
+const INFLUENCER_REVENUE_RATE = 0.35;
 
 declare const __SUPABASE_PUBLIC_URL__: string;
 declare const __SUPABASE_PUBLIC_ANON_KEY__: string;
@@ -63,6 +74,7 @@ interface ProfileRow {
 
 interface DepositRow {
   id: number;
+  user_id?: string;
   idempotency_key: string;
   phone: string;
   amount_kes: number;
@@ -171,11 +183,13 @@ export async function supabaseRegister(params: {
   password: string;
   displayName?: string;
   phone?: string;
+  referralCode?: string;
 }): Promise<{ token: string; user: UserProfile }> {
   if (!supabase) {
     throw new Error('Supabase is not configured.');
   }
   const email = params.email.trim().toLowerCase();
+  const cleanRef = (params.referralCode || '').trim().toUpperCase();
   const { data, error } = await supabase.auth.signUp({
     email,
     password: params.password,
@@ -183,6 +197,7 @@ export async function supabaseRegister(params: {
       data: {
         display_name: params.displayName?.trim() || email.split('@')[0] || 'Pilot',
         phone: params.phone?.trim() || null,
+        referred_by_code: /^[A-Z0-9-]{4,24}$/.test(cleanRef) ? cleanRef : null,
       },
     },
   });
@@ -336,6 +351,8 @@ export async function supabaseLoadSessionData(): Promise<{
   user: UserProfile;
   payments: PaymentTx[];
   withdrawals: WithdrawalRecord[];
+  referrals: ReferredClientItem[];
+  referralSummary: ReferralSummary;
 } | null> {
   if (!supabase) return null;
 
@@ -347,9 +364,10 @@ export async function supabaseLoadSessionData(): Promise<{
 
   let payments: PaymentTx[] = [];
   let withdrawals: WithdrawalRecord[] = [];
+  let referralsList: ReferredClientItem[] = [];
 
   try {
-    const [depRes, wdRes] = await Promise.all([
+    const [depRes, wdRes, refRpcRes] = await Promise.all([
       supabase
         .from('mpesa_deposits')
         .select('*')
@@ -362,6 +380,10 @@ export async function supabaseLoadSessionData(): Promise<{
         .eq('user_id', authUser.id)
         .order('created_at', { ascending: false })
         .limit(20),
+      supabase.rpc('get_my_referrals').then(
+        (r) => r,
+        () => ({ data: null, error: null }),
+      ),
     ]);
 
     if (!depRes.error && Array.isArray(depRes.data)) {
@@ -395,11 +417,50 @@ export async function supabaseLoadSessionData(): Promise<{
         createdAt: w.created_at,
       }));
     }
+
+    if (Array.isArray(refRpcRes.data)) {
+      referralsList = (refRpcRes.data as Record<string, unknown>[]).map((row, idx) => {
+        const totalDepositedKes = Number(Number(row.total_deposited_kes ?? 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const revenueEarnedKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        return {
+          id: idx + 1,
+          status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+          fraudRiskScore: 0,
+          rewardAmountKes: revenueEarnedKes,
+          createdAt: String(row.created_at || new Date().toISOString()),
+          referredEmail: String(row.referred_email || ''),
+          referredName: String(row.referred_name || 'Pilot'),
+          hasDeposited,
+          totalDepositedKes,
+          revenueEarnedKes,
+        };
+      });
+    }
   } catch {
     // Tables may not be created yet; profile still loads cleanly
   }
 
-  return { user, payments, withdrawals };
+  const depositedClients = referralsList.filter((r) => r.hasDeposited);
+  const totalClientDepositsKes = Number(
+    depositedClients.reduce((sum, r) => sum + r.totalDepositedKes, 0).toFixed(2),
+  );
+  const influencerRevenueKes = Number((totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+
+  return {
+    user,
+    payments,
+    withdrawals,
+    referrals: referralsList,
+    referralSummary: {
+      totalJoined: referralsList.length,
+      depositedClientsCount: depositedClients.length,
+      totalClientDepositsKes,
+      influencerRevenueKes,
+    },
+  };
 }
 
 export async function supabaseRecordDeposit(params: {
@@ -477,12 +538,14 @@ export async function supabaseLoadAdminRecords(): Promise<{
   users: UserProfile[];
   payments: PaymentTx[];
   withdrawals: WithdrawalRecord[];
+  referrals: AdminReferralClientRecord[];
+  influencerStats: AdminInfluencerSummary[];
 } | null> {
   if (!supabase) return null;
   try {
     const [profRes, depRes, wdRes] = await Promise.all([
-      supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(100),
-      supabase.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(60),
+      supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
       supabase
         .from('withdrawal_requests')
         .select('id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
@@ -494,26 +557,33 @@ export async function supabaseLoadAdminRecords(): Promise<{
       !profRes.error && Array.isArray(profRes.data)
         ? (profRes.data as ProfileRow[]).map(mapProfileRow)
         : [];
-    const payments =
-      !depRes.error && Array.isArray(depRes.data)
-        ? (depRes.data as DepositRow[]).map((d) => ({
-            id: Number(d.id),
-            idempotencyKey: d.idempotency_key,
-            provider: 'MPESA',
-            environment: 'SANDBOX' as const,
-            phone: d.phone,
-            amountKes: Number(d.amount_kes),
-            currency: 'KES',
-            checkoutRequestId: d.checkout_request_id,
-            merchantRequestId: d.merchant_request_id,
-            mpesaReceipt: d.mpesa_receipt,
-            resultCode: d.status === 'COMPLETED' ? 0 : null,
-            resultDesc: d.result_desc,
-            status: (d.status as PaymentTx['status']) || 'COMPLETED',
-            accountCreditType: 'SANDBOX_CASH',
-            createdAt: d.created_at,
-          }))
-        : [];
+    const depositRows =
+      !depRes.error && Array.isArray(depRes.data) ? (depRes.data as DepositRow[]) : [];
+    const depositsByUid = new Map<string, number>();
+    for (const d of depositRows) {
+      if (String(d.status || '').toUpperCase() === 'COMPLETED' && d.user_id) {
+        depositsByUid.set(d.user_id, (depositsByUid.get(d.user_id) || 0) + Number(d.amount_kes || 0));
+      }
+    }
+
+    const payments = depositRows.map((d) => ({
+      id: Number(d.id),
+      idempotencyKey: d.idempotency_key,
+      provider: 'MPESA',
+      environment: 'SANDBOX' as const,
+      phone: d.phone,
+      amountKes: Number(d.amount_kes),
+      currency: 'KES',
+      checkoutRequestId: d.checkout_request_id,
+      merchantRequestId: d.merchant_request_id,
+      mpesaReceipt: d.mpesa_receipt,
+      resultCode: d.status === 'COMPLETED' ? 0 : null,
+      resultDesc: d.result_desc,
+      status: (d.status as PaymentTx['status']) || 'COMPLETED',
+      accountCreditType: 'SANDBOX_CASH',
+      createdAt: d.created_at,
+    }));
+
     const withdrawals =
       !wdRes.error && Array.isArray(wdRes.data)
         ? (
@@ -534,7 +604,63 @@ export async function supabaseLoadAdminRecords(): Promise<{
           }))
         : [];
 
-    return { users, payments, withdrawals };
+    const userByRefCode = new Map(users.map((u) => [u.referralCode.toUpperCase(), u]));
+    const referrals: AdminReferralClientRecord[] = [];
+    const influencerMap = new Map<string, AdminInfluencerSummary>();
+
+    for (const client of users) {
+      if (!client.referredByCode) continue;
+      const inviter = userByRefCode.get(client.referredByCode.toUpperCase());
+      if (!inviter || inviter.uid === client.uid) continue;
+      const totalDepositedKes = Number((depositsByUid.get(client.uid) || 0).toFixed(2));
+      const hasDeposited = totalDepositedKes > 0;
+      const influencerRevenueKes = hasDeposited
+        ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+        : 0;
+
+      referrals.push({
+        id: client.id,
+        referralCode: inviter.referralCode,
+        referrerName: inviter.displayName,
+        referrerEmail: inviter.email,
+        referredName: client.displayName,
+        referredEmail: client.email,
+        status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+        fraudRiskScore: 0,
+        hasDeposited,
+        totalDepositedKes,
+        influencerRevenueKes,
+        createdAt: client.createdAt,
+      });
+
+      const inf = influencerMap.get(inviter.uid) || {
+        referrerId: inviter.id,
+        referrerUid: inviter.uid,
+        referrerName: inviter.displayName,
+        referrerEmail: inviter.email,
+        referralCode: inviter.referralCode,
+        totalJoined: 0,
+        depositedClientsCount: 0,
+        totalClientDepositsKes: 0,
+        influencerRevenueKes: 0,
+      };
+      inf.totalJoined += 1;
+      if (hasDeposited) {
+        inf.depositedClientsCount += 1;
+        inf.totalClientDepositsKes = Number((inf.totalClientDepositsKes + totalDepositedKes).toFixed(2));
+        inf.influencerRevenueKes = Number((inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+      }
+      influencerMap.set(inviter.uid, inf);
+    }
+
+    const influencerStats = Array.from(influencerMap.values()).sort(
+      (a, b) =>
+        b.influencerRevenueKes - a.influencerRevenueKes ||
+        b.depositedClientsCount - a.depositedClientsCount ||
+        b.totalJoined - a.totalJoined,
+    );
+
+    return { users, payments, withdrawals, referrals, influencerStats };
   } catch {
     return null;
   }

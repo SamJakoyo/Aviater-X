@@ -682,6 +682,8 @@ app.post('/api/auth/register', async (req, res) => {
   const password = String(req.body?.password || '');
   const displayName = String(req.body?.displayName || '').trim().slice(0, 48);
   const phone = String(req.body?.phone || '').trim().slice(0, 20) || null;
+  const rawReferralCode = String(req.body?.referralCode || '').trim().toUpperCase();
+  const validReferralCode = /^[A-Z0-9-]{4,24}$/.test(rawReferralCode) ? rawReferralCode : null;
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     res.status(400).json({ error: 'Enter a valid email address.' });
@@ -700,7 +702,11 @@ app.post('/api/auth/register', async (req, res) => {
           email,
           password,
           email_confirm: true,
-          user_metadata: { display_name: displayName || email.split('@')[0], phone },
+          user_metadata: {
+            display_name: displayName || email.split('@')[0],
+            phone,
+            referred_by_code: validReferralCode,
+          },
         });
         if (adminErr && !adminErr.message.toLowerCase().includes('already')) {
           res.status(400).json({ error: adminErr.message });
@@ -711,6 +717,20 @@ app.post('/api/auth/register', async (req, res) => {
           password,
         });
         if (!loginErr && loginData.user && loginData.session) {
+          if (validReferralCode) {
+            const { data: inviter } = await sb
+              .from('profiles')
+              .select('id, referral_code')
+              .eq('referral_code', validReferralCode)
+              .maybeSingle();
+            if (inviter && String(inviter.id) !== loginData.user.id) {
+              await sb
+                .from('profiles')
+                .update({ referred_by_code: validReferralCode })
+                .eq('id', loginData.user.id)
+                .is('referred_by_code', null);
+            }
+          }
           const user = buildDefaultUserProfile({
             uid: loginData.user.id,
             email,
@@ -731,7 +751,13 @@ app.post('/api/auth/register', async (req, res) => {
       const { data, error } = await sb.auth.signUp({
         email,
         password,
-        options: { data: { display_name: displayName || email.split('@')[0], phone } },
+        options: {
+          data: {
+            display_name: displayName || email.split('@')[0],
+            phone,
+            referred_by_code: validReferralCode,
+          },
+        },
       });
       if (error) {
         res.status(400).json({ error: error.message });
@@ -967,6 +993,8 @@ app.post('/api/auth/logout', (_req, res) => {
 // =========================================================================
 // AUTHENTICATED USER PROFILE (/api/me)
 // =========================================================================
+const INFLUENCER_REVENUE_RATE = 0.35;
+
 app.get('/api/me', async (req, res) => {
   const identity = await resolveIdentity(req);
   if (!identity) {
@@ -977,6 +1005,18 @@ app.get('/api/me', async (req, res) => {
   let userProfile = buildDefaultUserProfile(identity);
   let payments: unknown[] = [];
   let withdrawals: unknown[] = [];
+  let referralsList: {
+    id: number;
+    status: string;
+    fraudRiskScore: number;
+    rewardAmountKes: number;
+    createdAt: string;
+    referredEmail: string;
+    referredName: string;
+    hasDeposited: boolean;
+    totalDepositedKes: number;
+    revenueEarnedKes: number;
+  }[] = [];
 
   if (isSupabaseEnabled) {
     const sb = createSupabaseForRequest(identity.accessToken);
@@ -1000,6 +1040,8 @@ app.get('/api/me', async (req, res) => {
           phone: (d.phone as string | null) ?? null,
           role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(d.role || 'USER'),
           status: String(d.status || 'ACTIVE'),
+          referralCode: String(d.referral_code || userProfile.referralCode),
+          referredByCode: (d.referred_by_code as string | null) ?? null,
           demoBalance: Number(d.demo_balance ?? 10000),
           sandboxCashBalance: Number(d.real_balance ?? 0),
           promoCreditBalance: Number(d.promo_credit_balance ?? 0),
@@ -1036,8 +1078,93 @@ app.get('/api/me', async (req, res) => {
           createdAt: w.created_at,
         }));
       }
+
+      // Load referred clients & their completed deposits (35% influencer revenue for deposited clients only)
+      const sbAdmin = SUPABASE_SERVICE_KEY ? createSupabaseForRequest() : null;
+      if (sbAdmin) {
+        const { data: refProfiles } = await sbAdmin
+          .from('profiles')
+          .select('id, email, display_name, created_at')
+          .eq('referred_by_code', userProfile.referralCode)
+          .order('created_at', { ascending: false })
+          .limit(200);
+
+        if (Array.isArray(refProfiles) && refProfiles.length > 0) {
+          const refIds = refProfiles.map((p) => String(p.id)).filter((id) => id !== identity.uid);
+          const depSumByUid = new Map<string, number>();
+          if (refIds.length > 0) {
+            const { data: refDeps } = await sbAdmin
+              .from('mpesa_deposits')
+              .select('user_id, amount_kes, status')
+              .in('user_id', refIds)
+              .eq('status', 'COMPLETED');
+            if (Array.isArray(refDeps)) {
+              for (const dep of refDeps) {
+                const uid = String(dep.user_id);
+                depSumByUid.set(uid, (depSumByUid.get(uid) || 0) + Number(dep.amount_kes || 0));
+              }
+            }
+          }
+
+          referralsList = refProfiles
+            .filter((p) => String(p.id) !== identity.uid)
+            .map((p) => {
+              const uid = String(p.id);
+              const totalDepositedKes = Number((depSumByUid.get(uid) || 0).toFixed(2));
+              const hasDeposited = totalDepositedKes > 0;
+              const revenueEarnedKes = hasDeposited
+                ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+                : 0;
+              return {
+                id: stableNumericId(uid),
+                status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+                fraudRiskScore: 0,
+                rewardAmountKes: revenueEarnedKes,
+                createdAt: String(p.created_at || new Date().toISOString()),
+                referredEmail: String(p.email || ''),
+                referredName: String(p.display_name || 'Pilot'),
+                hasDeposited,
+                totalDepositedKes,
+                revenueEarnedKes,
+              };
+            });
+        }
+      } else {
+        // Fallback to SECURITY DEFINER RPC if schema.sql RPC is installed
+        const { data: rpcRefs } = await sb.rpc('get_my_referrals').then(
+          (r) => r,
+          () => ({ data: null }),
+        );
+        if (Array.isArray(rpcRefs)) {
+          referralsList = rpcRefs.map((row: Record<string, unknown>) => {
+            const totalDepositedKes = Number(Number(row.total_deposited_kes ?? 0).toFixed(2));
+            const hasDeposited = totalDepositedKes > 0;
+            const revenueEarnedKes = hasDeposited
+              ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+              : 0;
+            return {
+              id: stableNumericId(String(row.referred_id || row.referred_email || '')),
+              status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+              fraudRiskScore: 0,
+              rewardAmountKes: revenueEarnedKes,
+              createdAt: String(row.created_at || new Date().toISOString()),
+              referredEmail: String(row.referred_email || ''),
+              referredName: String(row.referred_name || 'Pilot'),
+              hasDeposited,
+              totalDepositedKes,
+              revenueEarnedKes,
+            };
+          });
+        }
+      }
     }
   }
+
+  const depositedClients = referralsList.filter((r) => r.hasDeposited);
+  const totalClientDepositsKes = Number(
+    depositedClients.reduce((sum, r) => sum + r.totalDepositedKes, 0).toFixed(2),
+  );
+  const influencerRevenueKes = Number((totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
 
   res.json({
     user: userProfile,
@@ -1046,8 +1173,89 @@ app.get('/api/me', async (req, res) => {
     withdrawals,
     ledger: [],
     notifications: [],
-    referrals: [],
+    referrals: referralsList,
+    referralSummary: {
+      totalJoined: referralsList.length,
+      depositedClientsCount: depositedClients.length,
+      totalClientDepositsKes,
+      influencerRevenueKes,
+    },
   });
+});
+
+app.post('/api/referrals/apply', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  const code = String(req.body?.referralCode || '').trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,24}$/.test(code)) {
+    res.status(400).json({ error: 'Enter a valid referral code (e.g. AVX-123456).' });
+    return;
+  }
+
+  if (isSupabaseEnabled) {
+    const sbAdmin = SUPABASE_SERVICE_KEY ? createSupabaseForRequest() : null;
+    if (sbAdmin) {
+      const { data: me } = await sbAdmin
+        .from('profiles')
+        .select('id, referral_code, referred_by_code')
+        .eq('id', identity.uid)
+        .maybeSingle();
+
+      if (!me) {
+        res.status(404).json({ error: 'Account profile not found.' });
+        return;
+      }
+      if (me.referred_by_code) {
+        res.status(400).json({ error: 'A referral code has already been linked to your account.' });
+        return;
+      }
+      if (String(me.referral_code || '').toUpperCase() === code) {
+        res.status(400).json({ error: 'Self-referral is not allowed.' });
+        return;
+      }
+
+      const { data: inviter } = await sbAdmin
+        .from('profiles')
+        .select('id, referral_code')
+        .eq('referral_code', code)
+        .maybeSingle();
+
+      if (!inviter) {
+        res.status(404).json({ error: 'Referral code not found.' });
+        return;
+      }
+
+      const { error: updErr } = await sbAdmin
+        .from('profiles')
+        .update({ referred_by_code: code, updated_at: new Date().toISOString() })
+        .eq('id', identity.uid);
+
+      if (updErr) {
+        res.status(500).json({ error: 'Unable to link referral code.' });
+        return;
+      }
+
+      res.json({ ok: true, referralCode: code, message: 'Referral code linked successfully.' });
+      return;
+    }
+
+    const sbUser = createSupabaseForRequest(identity.accessToken);
+    if (sbUser) {
+      const { data, error } = await sbUser.rpc('apply_referral_code', { p_code: code });
+      if (error) {
+        res.status(400).json({ error: error.message || 'Unable to apply referral code.' });
+        return;
+      }
+      res.json({ ok: true, referralCode: code, data, message: 'Referral code linked successfully.' });
+      return;
+    }
+  }
+
+  res.status(503).json({ error: 'Referral linking requires a configured database connection.' });
 });
 
 // =========================================================================
@@ -1951,12 +2159,14 @@ app.get('/api/admin/overview', async (req, res) => {
   let paymentsList: Record<string, unknown>[] = [];
   let withdrawalsList: Record<string, unknown>[] = [];
 
+  let depositsByUid = new Map<string, number>();
+
   if (isSupabaseEnabled) {
     const sb = createSupabaseForRequest(admin.accessToken);
     if (sb) {
       const [profRes, depRes, wdRes] = await Promise.all([
-        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(100),
-        sb.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(60),
+        sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
+        sb.from('mpesa_deposits').select('*').order('created_at', { ascending: false }).limit(500),
         sb
           .from('withdrawal_requests')
           .select('id, reference_code, phone, gross_amount_kes, tax_amount_kes, net_payout_kes, processing_window, status, created_at')
@@ -1989,6 +2199,12 @@ app.get('/api/admin/overview', async (req, res) => {
         }));
       }
       if (!depRes.error && Array.isArray(depRes.data)) {
+        for (const d of depRes.data) {
+          if (String(d.status || '').toUpperCase() === 'COMPLETED' && d.user_id) {
+            const uid = String(d.user_id);
+            depositsByUid.set(uid, (depositsByUid.get(uid) || 0) + Number(d.amount_kes || 0));
+          }
+        }
         paymentsList = depRes.data.map((d) => ({
           id: Number(d.id),
           idempotencyKey: d.idempotency_key,
@@ -2023,6 +2239,94 @@ app.get('/api/admin/overview', async (req, res) => {
     }
   }
 
+  // Build Influencer / Referral Deposit & 35% Revenue Attribution across all profiles
+  const userByRefCode = new Map(usersList.map((u) => [u.referralCode.toUpperCase(), u]));
+  const adminReferrals: {
+    id: number;
+    referralCode: string;
+    referrerName: string;
+    referrerEmail: string;
+    referredName: string;
+    referredEmail: string;
+    status: string;
+    fraudRiskScore: number;
+    hasDeposited: boolean;
+    totalDepositedKes: number;
+    influencerRevenueKes: number;
+    createdAt: string;
+  }[] = [];
+  const influencerMap = new Map<
+    string,
+    {
+      referrerId: number;
+      referrerUid: string;
+      referrerName: string;
+      referrerEmail: string;
+      referralCode: string;
+      totalJoined: number;
+      depositedClientsCount: number;
+      totalClientDepositsKes: number;
+      influencerRevenueKes: number;
+    }
+  >();
+
+  for (const client of usersList) {
+    if (!client.referredByCode) continue;
+    const inviter = userByRefCode.get(client.referredByCode.toUpperCase());
+    if (!inviter || inviter.uid === client.uid) continue;
+    const totalDepositedKes = Number((depositsByUid.get(client.uid) || 0).toFixed(2));
+    const hasDeposited = totalDepositedKes > 0;
+    const influencerRevenueKes = hasDeposited
+      ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+      : 0;
+
+    adminReferrals.push({
+      id: client.id,
+      referralCode: inviter.referralCode,
+      referrerName: inviter.displayName,
+      referrerEmail: inviter.email,
+      referredName: client.displayName,
+      referredEmail: client.email,
+      status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+      fraudRiskScore: 0,
+      hasDeposited,
+      totalDepositedKes,
+      influencerRevenueKes,
+      createdAt: client.createdAt,
+    });
+
+    const inf = influencerMap.get(inviter.uid) || {
+      referrerId: inviter.id,
+      referrerUid: inviter.uid,
+      referrerName: inviter.displayName,
+      referrerEmail: inviter.email,
+      referralCode: inviter.referralCode,
+      totalJoined: 0,
+      depositedClientsCount: 0,
+      totalClientDepositsKes: 0,
+      influencerRevenueKes: 0,
+    };
+    inf.totalJoined += 1;
+    if (hasDeposited) {
+      inf.depositedClientsCount += 1;
+      inf.totalClientDepositsKes = Number((inf.totalClientDepositsKes + totalDepositedKes).toFixed(2));
+      inf.influencerRevenueKes = Number((inf.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+    }
+    influencerMap.set(inviter.uid, inf);
+  }
+
+  const influencerStats = Array.from(influencerMap.values()).sort(
+    (a, b) =>
+      b.influencerRevenueKes - a.influencerRevenueKes ||
+      b.depositedClientsCount - a.depositedClientsCount ||
+      b.totalJoined - a.totalJoined,
+  );
+  const totalDepositedReferrals = adminReferrals.filter((r) => r.hasDeposited).length;
+  const totalReferredDepositsKes = Number(
+    adminReferrals.filter((r) => r.hasDeposited).reduce((sum, r) => sum + r.totalDepositedKes, 0).toFixed(2),
+  );
+  const totalInfluencerRevenueKes = Number((totalReferredDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2));
+
   const completedPayments = paymentsList.filter((p) => p.status === 'COMPLETED');
   const failedPayments = paymentsList.filter((p) => p.status === 'FAILED');
   const totalDeposited = completedPayments.reduce((sum, p) => sum + Number(p.amountKes || 0), 0);
@@ -2043,6 +2347,10 @@ app.get('/api/admin/overview', async (req, res) => {
       totalSandboxDeposited: totalDeposited,
       totalAiReports: 0,
       openTickets: 0,
+      totalReferredUsers: adminReferrals.length,
+      totalDepositedReferrals,
+      totalReferredDepositsKes,
+      totalInfluencerRevenueKes,
     },
     engineHealth: {
       status: 'OPERATIONAL',
@@ -2084,7 +2392,8 @@ app.get('/api/admin/overview', async (req, res) => {
     payments: paymentsList,
     withdrawals: withdrawalsList,
     promotions: [],
-    referrals: [],
+    referrals: adminReferrals,
+    influencerStats,
     aiReports: [],
     compliance: {
       id: 1,

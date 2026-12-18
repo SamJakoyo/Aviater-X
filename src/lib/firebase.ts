@@ -398,6 +398,7 @@ async function fallbackRegisterStaticHost(params: {
   password: string;
   displayName?: string;
   phone?: string;
+  referralCode?: string;
 }): Promise<{ token: string; user: UserProfile }> {
   const email = params.email.trim().toLowerCase();
   const accounts = readStaticAccounts();
@@ -432,6 +433,10 @@ async function fallbackRegisterStaticHost(params: {
     displayName: params.displayName,
     phone: params.phone,
   });
+  const cleanRef = (params.referralCode || '').trim().toUpperCase();
+  if (/^[A-Z0-9-]{4,24}$/.test(cleanRef) && cleanRef !== profile.referralCode) {
+    profile.referredByCode = cleanRef;
+  }
 
   accounts[email] = { passwordSalt: salt, passwordHash: hash, user: profile };
   writeStaticAccounts(accounts);
@@ -568,13 +573,48 @@ async function postAuthJson(
 export const signInWithGoogle = () =>
   isSupabaseConfigured ? supabaseSignInWithGoogle() : signInWithPopup(auth, googleAuthProvider);
 
+const PENDING_REF_KEY = 'avx_pending_ref';
+
+export function getPendingReferralCode(): string | null {
+  try {
+    const raw = (localStorage.getItem(PENDING_REF_KEY) || '').trim().toUpperCase();
+    return /^[A-Z0-9-]{4,24}$/.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setPendingReferralCode(code: string): void {
+  const clean = code.trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,24}$/.test(clean)) return;
+  try {
+    localStorage.setItem(PENDING_REF_KEY, clean);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearPendingReferralCode(): void {
+  try {
+    localStorage.removeItem(PENDING_REF_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function registerWithEmail(params: {
   email: string;
   password: string;
   displayName?: string;
   phone?: string;
+  referralCode?: string;
 }): Promise<{ token: string; user: UserProfile }> {
-  const normalized = { ...params, email: params.email.trim().toLowerCase() };
+  const pendingRef = params.referralCode || getPendingReferralCode() || undefined;
+  const normalized = {
+    ...params,
+    email: params.email.trim().toLowerCase(),
+    ...(pendingRef ? { referralCode: pendingRef } : {}),
+  };
   if (isSupabaseConfigured) {
     try {
       // Try server route first (auto-confirms email when SUPABASE_SERVICE_ROLE_KEY is set on Vercel)
@@ -585,19 +625,23 @@ export async function registerWithEmail(params: {
         () => supabaseRegister(normalized),
       );
       setSessionToken(serverResult.token);
+      if (pendingRef) clearPendingReferralCode();
       return serverResult;
     } catch {
       const result = await supabaseRegister(normalized);
       setSessionToken(result.token);
+      if (pendingRef) clearPendingReferralCode();
       return result;
     }
   }
-  return postAuthJson(
+  const result = await postAuthJson(
     '/api/auth/register',
     normalized,
     'Registration failed. Please try again.',
     () => fallbackRegisterStaticHost(normalized),
   );
+  if (pendingRef) clearPendingReferralCode();
+  return result;
 }
 
 export async function loginWithEmail(params: {

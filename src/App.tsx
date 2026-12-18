@@ -3,14 +3,17 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   auth,
   authFetch,
+  clearPendingReferralCode,
   getFallbackPayments,
   getFallbackSessionUser,
   getFallbackWithdrawals,
+  getPendingReferralCode,
   getSessionToken,
   isOwnerAdmin,
   isStaticHost404,
   logOut,
   parseJsonSafe,
+  setPendingReferralCode,
 } from './lib/firebase.ts';
 import {
   isSupabaseConfigured,
@@ -39,6 +42,8 @@ import type {
   NotificationItem,
   PaymentTx,
   PromoCampaign,
+  ReferralSummary,
+  ReferredClientItem,
   UserProfile,
   WithdrawalRecord,
 } from './types.ts';
@@ -74,17 +79,13 @@ export default function App() {
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [referralsList, setReferralsList] = useState<
-    {
-      id: number;
-      status: string;
-      fraudRiskScore: number;
-      rewardAmountKes: number;
-      createdAt: string;
-      referredEmail: string;
-      referredName: string;
-    }[]
-  >([]);
+  const [referralsList, setReferralsList] = useState<ReferredClientItem[]>([]);
+  const [referralSummary, setReferralSummary] = useState<ReferralSummary>({
+    totalJoined: 0,
+    depositedClientsCount: 0,
+    totalClientDepositsKes: 0,
+    influencerRevenueKes: 0,
+  });
 
   // Local guest demo session balance
   const [guestId] = useState(() => {
@@ -135,7 +136,6 @@ export default function App() {
       try {
         const sb = await supabaseLoadSessionData();
         if (!sb) {
-          // Only clear user if there is also no active verified local fallback account
           const fallbackUser = getFallbackSessionUser();
           if (fallbackUser) {
             setUser(fallbackUser);
@@ -145,12 +145,36 @@ export default function App() {
             setUser(null);
             setPayments([]);
             setWithdrawals([]);
+            setReferralsList([]);
+            setReferralSummary({
+              totalJoined: 0,
+              depositedClientsCount: 0,
+              totalClientDepositsKes: 0,
+              influencerRevenueKes: 0,
+            });
           }
           return;
         }
         setUser(sb.user);
         setPayments(sb.payments);
         setWithdrawals(sb.withdrawals);
+        setReferralsList(sb.referrals);
+        setReferralSummary(sb.referralSummary);
+
+        // Also enrich from /api/me on Vercel/Express so service-role referral stats load even before RPC setup
+        try {
+          const meRes = await authFetch('/api/me');
+          const { parsed: meData } = await parseJsonSafe<{
+            referrals?: ReferredClientItem[];
+            referralSummary?: ReferralSummary;
+          }>(meRes);
+          if (meRes.ok && meData?.referrals) {
+            setReferralsList(meData.referrals);
+            if (meData.referralSummary) setReferralSummary(meData.referralSummary);
+          }
+        } catch {
+          // Keep Supabase session data
+        }
         return;
       } catch (err) {
         console.error('Failed syncing Supabase profile:', err);
@@ -169,6 +193,12 @@ export default function App() {
           setLedger([]);
           setNotifications([]);
           setReferralsList([]);
+          setReferralSummary({
+            totalJoined: 0,
+            depositedClientsCount: 0,
+            totalClientDepositsKes: 0,
+            influencerRevenueKes: 0,
+          });
         }
         return;
       }
@@ -179,7 +209,8 @@ export default function App() {
         withdrawals?: WithdrawalRecord[];
         ledger?: LedgerEntry[];
         notifications?: NotificationItem[];
-        referrals?: typeof referralsList;
+        referrals?: ReferredClientItem[];
+        referralSummary?: ReferralSummary;
       }>(res);
 
       if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
@@ -199,7 +230,20 @@ export default function App() {
       setWithdrawals(data.withdrawals || []);
       setLedger(data.ledger || []);
       setNotifications(data.notifications || []);
-      setReferralsList(data.referrals || []);
+      const refs = data.referrals || [];
+      setReferralsList(refs);
+      if (data.referralSummary) {
+        setReferralSummary(data.referralSummary);
+      } else {
+        const depClients = refs.filter((r) => r.hasDeposited);
+        const totalDeps = depClients.reduce((s, r) => s + Number(r.totalDepositedKes || 0), 0);
+        setReferralSummary({
+          totalJoined: refs.length,
+          depositedClientsCount: depClients.length,
+          totalClientDepositsKes: Number(totalDeps.toFixed(2)),
+          influencerRevenueKes: Number((totalDeps * 0.35).toFixed(2)),
+        });
+      }
     } catch (err) {
       const fallbackUser = getFallbackSessionUser();
       if (fallbackUser) {
@@ -260,6 +304,41 @@ export default function App() {
       }
     }
   }, [refreshUserAccount]);
+
+  // Capture referral attribution code (?ref=AVX-XXXXXX) from incoming share links
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const ref = (params.get('ref') || '').trim().toUpperCase();
+      if (/^[A-Z0-9-]{4,24}$/.test(ref)) {
+        setPendingReferralCode(ref);
+      }
+    } catch {
+      // Ignore malformed URL params
+    }
+  }, []);
+
+  // Auto-link pending referral code once the user signs in (if not already linked)
+  useEffect(() => {
+    if (!user || user.referredByCode) return;
+    const pending = getPendingReferralCode();
+    if (!pending || pending === user.referralCode.toUpperCase()) {
+      if (pending === user.referralCode.toUpperCase()) clearPendingReferralCode();
+      return;
+    }
+    void authFetch('/api/referrals/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        referralCode: pending,
+        deviceFingerprint: navigator.userAgent.slice(0, 60),
+      }),
+    })
+      .then((res) => {
+        clearPendingReferralCode();
+        if (res.ok) void refreshUserAccount();
+      })
+      .catch(() => undefined);
+  }, [user?.uid, user?.referredByCode, user?.referralCode, refreshUserAccount]);
 
   // Track live website page views for Admin Website Analytics
   useEffect(() => {
@@ -546,6 +625,7 @@ export default function App() {
           ledger={ledger}
           notifications={notifications}
           referralsList={referralsList}
+          referralSummary={referralSummary}
           promotions={promotions}
           compliance={compliance}
           onSignIn={handleOpenSignIn}

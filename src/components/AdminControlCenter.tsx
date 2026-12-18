@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   XCircle,
   Copy,
+  Share2,
 } from 'lucide-react';
 import {
   authFetch,
@@ -46,6 +47,8 @@ import {
 } from '../lib/siteAnalytics.ts';
 import type {
   AIReportItem,
+  AdminInfluencerSummary,
+  AdminReferralClientRecord,
   ComplianceConfig,
   GameCatalogItem,
   PaymentTx,
@@ -59,6 +62,7 @@ type AdminTab =
   | 'analytics'
   | 'diagnostics'
   | 'users'
+  | 'referrals'
   | 'games'
   | 'aviator'
   | 'ai'
@@ -83,6 +87,10 @@ interface AdminOverviewData {
     totalSandboxDeposited: number;
     totalAiReports: number;
     openTickets: number;
+    totalReferredUsers?: number;
+    totalDepositedReferrals?: number;
+    totalReferredDepositsKes?: number;
+    totalInfluencerRevenueKes?: number;
   };
   engineHealth: {
     status: string;
@@ -109,13 +117,8 @@ interface AdminOverviewData {
   payments: PaymentTx[];
   withdrawals?: WithdrawalRecord[];
   promotions: PromoCampaign[];
-  referrals: {
-    id: number;
-    referralCode: string;
-    status: string;
-    fraudRiskScore: number;
-    createdAt: string;
-  }[];
+  referrals: AdminReferralClientRecord[];
+  influencerStats?: AdminInfluencerSummary[];
   aiReports: AIReportItem[];
   compliance: ComplianceConfig | null;
   auditLogs: {
@@ -143,15 +146,16 @@ const ADMIN_TABS: { id: AdminTab; label: string; Icon: typeof LayoutDashboard }[
   { id: 'analytics', label: 'B. Website Analytics', Icon: BarChart3 },
   { id: 'diagnostics', label: 'C. Live Checkups & Endpoints', Icon: Activity },
   { id: 'users', label: 'D. Users', Icon: Users },
-  { id: 'games', label: 'E. Games', Icon: Gamepad2 },
-  { id: 'aviator', label: 'F. Aviator Engine', Icon: Plane },
-  { id: 'ai', label: 'G. AI Management', Icon: BrainCircuit },
-  { id: 'website', label: 'H. Website CMS', Icon: Globe },
-  { id: 'mobile', label: 'I. Mobile Apps', Icon: Smartphone },
-  { id: 'payments', label: 'J. M-PESA Payments', Icon: CreditCard },
-  { id: 'promotions', label: 'K. Promotions', Icon: Gift },
-  { id: 'security', label: 'L. Security & Audit', Icon: ShieldCheck },
-  { id: 'reports', label: 'M. Reports Export', Icon: FileBarChart2 },
+  { id: 'referrals', label: 'E. Referrals & Influencers', Icon: Share2 },
+  { id: 'games', label: 'F. Games', Icon: Gamepad2 },
+  { id: 'aviator', label: 'G. Aviator Engine', Icon: Plane },
+  { id: 'ai', label: 'H. AI Management', Icon: BrainCircuit },
+  { id: 'website', label: 'I. Website CMS', Icon: Globe },
+  { id: 'mobile', label: 'J. Mobile Apps', Icon: Smartphone },
+  { id: 'payments', label: 'K. M-PESA Payments', Icon: CreditCard },
+  { id: 'promotions', label: 'L. Promotions', Icon: Gift },
+  { id: 'security', label: 'M. Security & Audit', Icon: ShieldCheck },
+  { id: 'reports', label: 'N. Reports Export', Icon: FileBarChart2 },
 ];
 
 export default function AdminControlCenter({
@@ -167,6 +171,8 @@ export default function AdminControlCenter({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
+  const [influencerSearch, setInfluencerSearch] = useState('');
+  const [depositedOnlyFilter, setDepositedOnlyFilter] = useState(false);
   const [staticMode, setStaticMode] = useState(false);
 
   // Live Website Checkups, Endpoint Diagnostics & Analytics state
@@ -202,6 +208,16 @@ export default function AdminControlCenter({
             : [];
     const paymentsList = sbRecords ? sbRecords.payments : localRecords.payments;
     const withdrawalsList = sbRecords ? sbRecords.withdrawals : localRecords.withdrawals;
+    const referralsList = sbRecords?.referrals || [];
+    const influencerStatsList = sbRecords?.influencerStats || [];
+    const totalDepositedReferrals = referralsList.filter((r) => r.hasDeposited).length;
+    const totalReferredDepositsKes = Number(
+      referralsList
+        .filter((r) => r.hasDeposited)
+        .reduce((sum, r) => sum + Number(r.totalDepositedKes || 0), 0)
+        .toFixed(2),
+    );
+    const totalInfluencerRevenueKes = Number((totalReferredDepositsKes * 0.35).toFixed(2));
 
     const snap = localAviatorEngine.getSnapshot();
     const hedging = localAviatorEngine.getHedgingConfig();
@@ -227,6 +243,10 @@ export default function AdminControlCenter({
         totalSandboxDeposited: totalDeposited,
         totalAiReports: 0,
         openTickets: 0,
+        totalReferredUsers: referralsList.length,
+        totalDepositedReferrals,
+        totalReferredDepositsKes,
+        totalInfluencerRevenueKes,
       },
       engineHealth: {
         status: 'OPERATIONAL',
@@ -268,7 +288,8 @@ export default function AdminControlCenter({
       payments: paymentsList,
       withdrawals: withdrawalsList,
       promotions: [],
-      referrals: [],
+      referrals: referralsList,
+      influencerStats: influencerStatsList,
       aiReports: [],
       compliance: {
         id: 1,
@@ -670,8 +691,14 @@ export default function AdminControlCenter({
                   { label: 'Real KES Deposited', val: `KSh ${data.kpis.totalSandboxDeposited.toLocaleString()}` },
                   { label: 'Completed STK Pushes', val: data.kpis.completedPayments },
                   { label: 'Failed STK Pushes', val: data.kpis.failedPayments },
-                  { label: 'AI Reports Archived', val: data.kpis.totalAiReports },
-                  { label: 'Open Support Tickets', val: data.kpis.openTickets },
+                  {
+                    label: 'Deposited Referrals',
+                    val: `${data.kpis.totalDepositedReferrals ?? data.referrals.filter((r) => r.hasDeposited).length} / ${data.kpis.totalReferredUsers ?? data.referrals.length}`,
+                  },
+                  {
+                    label: 'Influencer Revenue (35%)',
+                    val: `KSh ${(data.kpis.totalInfluencerRevenueKes ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+                  },
                 ].map((m) => (
                   <div key={m.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
                     <div className="text-xs text-[#9299A6]">{m.label}</div>
@@ -1091,6 +1118,228 @@ export default function AdminControlCenter({
               </div>
             </div>
           )}
+
+          {/* E. REFERRALS & INFLUENCER REVENUE MONITORING */}
+          {tab === 'referrals' && (() => {
+            const influencers = data.influencerStats || [];
+            const allRefClients = data.referrals || [];
+            const totalJoined = data.kpis.totalReferredUsers ?? allRefClients.length;
+            const totalDepositedClients =
+              data.kpis.totalDepositedReferrals ?? allRefClients.filter((r) => r.hasDeposited).length;
+            const totalClientDeposits =
+              data.kpis.totalReferredDepositsKes ??
+              allRefClients.reduce((s, r) => s + (r.hasDeposited ? r.totalDepositedKes : 0), 0);
+            const totalInfluencerRev =
+              data.kpis.totalInfluencerRevenueKes ?? Number((totalClientDeposits * 0.35).toFixed(2));
+
+            const q = influencerSearch.trim().toLowerCase();
+            const filteredInfluencers = influencers.filter(
+              (inf) =>
+                !q ||
+                inf.referrerName.toLowerCase().includes(q) ||
+                inf.referrerEmail.toLowerCase().includes(q) ||
+                inf.referralCode.toLowerCase().includes(q),
+            );
+            const filteredClients = allRefClients.filter((c) => {
+              if (depositedOnlyFilter && !c.hasDeposited) return false;
+              if (!q) return true;
+              return (
+                c.referrerName.toLowerCase().includes(q) ||
+                c.referrerEmail.toLowerCase().includes(q) ||
+                c.referralCode.toLowerCase().includes(q) ||
+                c.referredName.toLowerCase().includes(q) ||
+                c.referredEmail.toLowerCase().includes(q)
+              );
+            });
+
+            return (
+              <div className="space-y-6">
+                {/* Summary KPIs */}
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+                  {[
+                    { label: 'Active Influencers', val: influencers.length.toLocaleString(), accent: 'text-white' },
+                    { label: 'Joined via Links', val: totalJoined.toLocaleString(), accent: 'text-white' },
+                    { label: 'Joined & Deposited', val: totalDepositedClients.toLocaleString(), accent: 'text-[#28A909]' },
+                    {
+                      label: 'Client Deposits',
+                      val: `KSh ${totalClientDeposits.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+                      accent: 'text-white',
+                    },
+                    {
+                      label: 'Influencer Revenue (35%)',
+                      val: `KSh ${totalInfluencerRev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+                      accent: 'text-[#28A909]',
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className="p-4 rounded-xl bg-[#141720] border border-white/10">
+                      <div className="text-[11px] text-[#9299A6]">{item.label}</div>
+                      <div className={`font-mono font-bold text-lg sm:text-xl tabular-nums mt-1 ${item.accent}`}>
+                        {item.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Search + Filter Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <input
+                    type="text"
+                    value={influencerSearch}
+                    onChange={(e) => setInfluencerSearch(e.target.value)}
+                    placeholder="Search by influencer, client email, or referral code..."
+                    className="w-full max-w-md px-3.5 py-2 bg-[#141720] border border-white/15 rounded-md text-xs text-white"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDepositedOnlyFilter(false)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                        !depositedOnlyFilter
+                          ? 'bg-[#F12E3B] text-white'
+                          : 'bg-[#141720] border border-white/10 text-[#C5CAD3]'
+                      }`}
+                    >
+                      All Clients ({allRefClients.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDepositedOnlyFilter(true)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                        depositedOnlyFilter
+                          ? 'bg-[#28A909] text-white'
+                          : 'bg-[#141720] border border-white/10 text-[#C5CAD3]'
+                      }`}
+                    >
+                      Deposited Only ({totalDepositedClients})
+                    </button>
+                  </div>
+                </div>
+
+                {/* Influencer Summary Leaderboard Table */}
+                <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                  <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">
+                      Influencer Performance &amp; Revenue (35% of Deposited Client Funds)
+                    </span>
+                    <span className="text-[11px] font-mono text-[#9299A6]">
+                      {filteredInfluencers.length} influencers
+                    </span>
+                  </div>
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-[#080A10] text-[#9299A6]">
+                      <tr>
+                        <th className="px-4 py-2.5">Influencer</th>
+                        <th className="px-4 py-2.5">Referral Code</th>
+                        <th className="px-4 py-2.5 text-right">Joined</th>
+                        <th className="px-4 py-2.5 text-right">Deposited Clients</th>
+                        <th className="px-4 py-2.5 text-right">Client Deposits (KES)</th>
+                        <th className="px-4 py-2.5 text-right">Influencer Revenue (35%)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {filteredInfluencers.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-6 text-center text-[#9299A6]">
+                            No influencer referrals recorded yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredInfluencers.map((inf) => (
+                          <tr key={inf.referrerUid} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5">
+                              <div className="font-semibold text-white">{inf.referrerName}</div>
+                              <div className="text-[11px] text-[#9299A6]">{inf.referrerEmail}</div>
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-[#C5CAD3]">{inf.referralCode}</td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-white">
+                              {inf.totalJoined}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-[#28A909]">
+                              {inf.depositedClientsCount}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-white">
+                              KSh {inf.totalClientDepositsKes.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums font-bold text-[#28A909]">
+                              KSh {inf.influencerRevenueKes.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Detailed Per-Client Referral Deposit Attribution Table */}
+                <div className="rounded-xl bg-[#141720] border border-white/10 overflow-x-auto">
+                  <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">
+                      Referred Clients &amp; Deposit Attribution ({filteredClients.length})
+                    </span>
+                    <span className="text-[11px] text-[#9299A6]">
+                      Only clients with completed deposits generate revenue
+                    </span>
+                  </div>
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-[#080A10] text-[#9299A6]">
+                      <tr>
+                        <th className="px-4 py-2.5">Influencer</th>
+                        <th className="px-4 py-2.5">Invited Client</th>
+                        <th className="px-4 py-2.5">Deposit Status</th>
+                        <th className="px-4 py-2.5 text-right">Client Deposited</th>
+                        <th className="px-4 py-2.5 text-right">Influencer Revenue</th>
+                        <th className="px-4 py-2.5">Joined</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {filteredClients.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-6 text-center text-[#9299A6]">
+                            No referred clients match this filter yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredClients.map((rec) => (
+                          <tr key={`${rec.referralCode}-${rec.id}`} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5">
+                              <div className="font-semibold text-white">{rec.referrerName}</div>
+                              <div className="font-mono text-[11px] text-[#9299A6]">{rec.referralCode}</div>
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <div className="text-white">{rec.referredName}</div>
+                              <div className="text-[11px] text-[#9299A6]">{rec.referredEmail}</div>
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
+                                  rec.hasDeposited
+                                    ? 'bg-[#28A909]/20 text-[#28A909]'
+                                    : 'bg-white/5 text-[#9299A6]'
+                                }`}
+                              >
+                                {rec.hasDeposited ? 'DEPOSITED' : 'NO DEPOSIT'}
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-white">
+                              KSh {rec.totalDepositedKes.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-[#28A909]">
+                              {rec.hasDeposited
+                                ? `KSh ${rec.influencerRevenueKes.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-[#9299A6]">
+                              {new Date(rec.createdAt).toLocaleDateString()}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* D. USER MANAGEMENT */}
           {tab === 'users' && (
@@ -1739,6 +1988,32 @@ export default function AdminControlCenter({
                         g.status,
                         g.rtpPercent,
                         g.totalRoundsPlayed,
+                      ]),
+                    ),
+                },
+                {
+                  title: 'Influencer & Referral Revenue Report (CSV)',
+                  desc: 'Influencer referral counts, deposited clients, total client deposits, and 35% revenue totals.',
+                  action: () =>
+                    downloadCsv(
+                      'aviator-x-influencer-revenue.csv',
+                      [
+                        'InfluencerName',
+                        'InfluencerEmail',
+                        'ReferralCode',
+                        'TotalJoined',
+                        'DepositedClients',
+                        'TotalClientDepositsKES',
+                        'InfluencerRevenue35PctKES',
+                      ],
+                      (data.influencerStats || []).map((inf) => [
+                        inf.referrerName,
+                        inf.referrerEmail,
+                        inf.referralCode,
+                        inf.totalJoined,
+                        inf.depositedClientsCount,
+                        inf.totalClientDepositsKes,
+                        inf.influencerRevenueKes,
                       ]),
                     ),
                 },

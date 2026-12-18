@@ -3,7 +3,9 @@ import crypto from 'crypto';
 import http from 'http';
 import path from 'path';
 import express from 'express';
-import { and, count, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+
+const INFLUENCER_REVENUE_RATE = 0.35;
 
 import { db } from './src/db/index.ts';
 import {
@@ -289,8 +291,22 @@ async function startServer() {
         return;
       }
 
+      const rawRefCode = String(req.body?.referralCode || '').trim().toUpperCase();
+      let appliedRefCode: string | null = null;
+      let referrerRow: typeof users.$inferSelect | null = null;
+      if (/^[A-Z0-9-]{4,24}$/.test(rawRefCode)) {
+        const [foundReferrer] = await db.select().from(users).where(eq(users.referralCode, rawRefCode));
+        if (foundReferrer) {
+          appliedRefCode = rawRefCode;
+          referrerRow = foundReferrer;
+        }
+      }
+
       const uid = `local_${crypto.randomBytes(12).toString('hex')}`;
       const isInitialAdmin = email === OWNER_ADMIN_EMAIL;
+      const newRefCode = generateReferralCode(uid);
+      const validRefCode = appliedRefCode && appliedRefCode !== newRefCode ? appliedRefCode : null;
+
       const [created] = await db
         .insert(users)
         .values({
@@ -300,13 +316,33 @@ async function startServer() {
           displayName: displayName || email.split('@')[0] || 'Pilot',
           phone,
           role: isInitialAdmin ? 'SUPER_ADMIN' : 'USER',
-          referralCode: generateReferralCode(uid),
+          referralCode: newRefCode,
+          referredByCode: validRefCode,
           demoBalance: 10000,
           sandboxCashBalance: 0,
           promoCreditBalance: 0,
           expiredPromoBalance: 0,
         })
         .returning();
+
+      if (validRefCode && referrerRow) {
+        const fraudFlags: string[] = [];
+        let fraudRiskScore = 10;
+        if (referrerRow.phone && created.phone && referrerRow.phone === created.phone) {
+          fraudFlags.push('DUPLICATE_PHONE');
+          fraudRiskScore += 65;
+        }
+        await db.insert(referrals).values({
+          referrerUserId: referrerRow.id,
+          referredUserId: created.id,
+          referralCode: validRefCode,
+          status: fraudRiskScore >= 50 ? 'FLAGGED' : 'REGISTERED',
+          fraudRiskScore,
+          fraudFlags,
+          ipAddress: req.ip || 'unknown',
+          deviceFingerprint: null,
+        });
+      }
 
       await db.insert(notifications).values({
         userId: created.id,
@@ -484,6 +520,7 @@ async function startServer() {
         db
           .select({
             id: referrals.id,
+            referredUserId: referrals.referredUserId,
             status: referrals.status,
             fraudRiskScore: referrals.fraudRiskScore,
             rewardAmountKes: referrals.rewardAmountKes,
@@ -497,6 +534,98 @@ async function startServer() {
           .orderBy(desc(referrals.createdAt)),
       ]);
 
+      // Also include users linked via referredByCode directly in case a referrals row wasn't inserted
+      const directReferredUsers = await db
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .where(eq(users.referredByCode, user.referralCode));
+
+      const mergedRefMap = new Map<
+        number,
+        {
+          id: number;
+          referredUserId: number;
+          status: string;
+          fraudRiskScore: number;
+          rewardAmountKes: number;
+          createdAt: Date;
+          referredEmail: string;
+          referredName: string;
+        }
+      >();
+      for (const r of userReferrals) {
+        mergedRefMap.set(r.referredUserId, r);
+      }
+      for (const du of directReferredUsers) {
+        if (!mergedRefMap.has(du.id) && du.id !== user.id) {
+          mergedRefMap.set(du.id, {
+            id: du.id,
+            referredUserId: du.id,
+            status: 'REGISTERED',
+            fraudRiskScore: 0,
+            rewardAmountKes: 0,
+            createdAt: du.createdAt,
+            referredEmail: du.email,
+            referredName: du.displayName,
+          });
+        }
+      }
+
+      const mergedRefs = Array.from(mergedRefMap.values());
+      const referredIds = mergedRefs.map((r) => r.referredUserId);
+      const depositSumByUserId = new Map<number, number>();
+      if (referredIds.length > 0) {
+        const depositRows = await db
+          .select({
+            userId: paymentTransactions.userId,
+            totalKes: sql<number>`coalesce(sum(${paymentTransactions.amountKes}), 0)`,
+          })
+          .from(paymentTransactions)
+          .where(
+            and(
+              inArray(paymentTransactions.userId, referredIds),
+              eq(paymentTransactions.status, 'COMPLETED'),
+            ),
+          )
+          .groupBy(paymentTransactions.userId);
+        for (const row of depositRows) {
+          depositSumByUserId.set(row.userId, Number(row.totalKes || 0));
+        }
+      }
+
+      const enrichedReferrals = mergedRefs.map((r) => {
+        const totalDepositedKes = Number((depositSumByUserId.get(r.referredUserId) || 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const revenueEarnedKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        return {
+          id: r.id,
+          status: hasDeposited ? 'DEPOSITED' : r.status,
+          fraudRiskScore: r.fraudRiskScore,
+          rewardAmountKes: revenueEarnedKes,
+          createdAt: r.createdAt,
+          referredEmail: r.referredEmail,
+          referredName: r.referredName,
+          hasDeposited,
+          totalDepositedKes,
+          revenueEarnedKes,
+        };
+      });
+
+      const depositedClients = enrichedReferrals.filter((r) => r.hasDeposited);
+      const totalClientDepositsKes = Number(
+        depositedClients.reduce((sum, r) => sum + r.totalDepositedKes, 0).toFixed(2),
+      );
+      const influencerRevenueKes = Number(
+        (totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+      );
+
       res.json({
         user: sanitizeUser(user),
         bets: userBets,
@@ -504,7 +633,13 @@ async function startServer() {
         withdrawals: userWithdrawals,
         ledger: userLedger,
         notifications: userNotifs,
-        referrals: userReferrals,
+        referrals: enrichedReferrals,
+        referralSummary: {
+          totalJoined: enrichedReferrals.length,
+          depositedClientsCount: depositedClients.length,
+          totalClientDepositsKes,
+          influencerRevenueKes,
+        },
       });
     } catch (error) {
       console.error('GET /api/me failed:', error);
@@ -675,8 +810,7 @@ async function startServer() {
 
       res.json({
         referral: created,
-        message:
-          'Referral linked. Note: referral promotional payouts remain disabled until regulatory approval is granted.',
+        message: 'Referral code linked successfully.',
       });
     } catch (error) {
       console.error('Apply referral failed:', error);
@@ -1350,24 +1484,175 @@ async function startServer() {
         allTickets,
         contentRows,
         totalBetsCount,
+        completedDepositAggs,
       ] = await Promise.all([
-        db.select().from(users).orderBy(desc(users.createdAt)).limit(100),
+        db.select().from(users).orderBy(desc(users.createdAt)).limit(500),
         db.select().from(games).orderBy(games.id),
         db.select().from(gameRounds).orderBy(desc(gameRounds.roundNumber)).limit(30),
-        db.select().from(paymentTransactions).orderBy(desc(paymentTransactions.createdAt)).limit(50),
+        db.select().from(paymentTransactions).orderBy(desc(paymentTransactions.createdAt)).limit(100),
         db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(50),
         db.select().from(promotionalCampaigns).orderBy(promotionalCampaigns.id),
-        db.select().from(referrals).orderBy(desc(referrals.createdAt)).limit(50),
+        db.select().from(referrals).orderBy(desc(referrals.createdAt)).limit(500),
         db.select().from(aiReports).orderBy(desc(aiReports.createdAt)).limit(20),
         db.select().from(complianceSettings).where(eq(complianceSettings.key, 'global')),
         db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(60),
         db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(40),
         db.select().from(siteContent),
         db.select({ total: count() }).from(gameBets),
+        db
+          .select({
+            userId: paymentTransactions.userId,
+            totalKes: sql<number>`coalesce(sum(${paymentTransactions.amountKes}), 0)`,
+          })
+          .from(paymentTransactions)
+          .where(eq(paymentTransactions.status, 'COMPLETED'))
+          .groupBy(paymentTransactions.userId),
       ]);
 
       const completedPayments = allPayments.filter((p) => p.status === 'COMPLETED');
       const totalSandboxDeposited = completedPayments.reduce((s, p) => s + p.amountKes, 0);
+
+      // Build comprehensive Influencer / Referral Deposit & 35% Revenue Attribution
+      const userById = new Map(allUsers.map((u) => [u.id, u]));
+      const userByRefCode = new Map(allUsers.map((u) => [u.referralCode.toUpperCase(), u]));
+      const completedDepositsByUserId = new Map<number, number>();
+      for (const agg of completedDepositAggs) {
+        completedDepositsByUserId.set(agg.userId, Number(agg.totalKes || 0));
+      }
+
+      const referralRecordByClientId = new Map<
+        number,
+        {
+          id: number;
+          referrerId: number;
+          referralCode: string;
+          referrerName: string;
+          referrerEmail: string;
+          referredName: string;
+          referredEmail: string;
+          status: string;
+          fraudRiskScore: number;
+          hasDeposited: boolean;
+          totalDepositedKes: number;
+          influencerRevenueKes: number;
+          createdAt: string;
+        }
+      >();
+
+      for (const ref of allReferrals) {
+        const referrer = userById.get(ref.referrerUserId);
+        const client = userById.get(ref.referredUserId);
+        if (!referrer || !client || referrer.id === client.id) continue;
+        const totalDepositedKes = Number((completedDepositsByUserId.get(client.id) || 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const influencerRevenueKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        referralRecordByClientId.set(client.id, {
+          id: ref.id,
+          referrerId: referrer.id,
+          referralCode: ref.referralCode,
+          referrerName: referrer.displayName,
+          referrerEmail: referrer.email,
+          referredName: client.displayName,
+          referredEmail: client.email,
+          status: hasDeposited ? 'DEPOSITED' : ref.status,
+          fraudRiskScore: ref.fraudRiskScore,
+          hasDeposited,
+          totalDepositedKes,
+          influencerRevenueKes,
+          createdAt: ref.createdAt.toISOString(),
+        });
+      }
+
+      for (const u of allUsers) {
+        if (!u.referredByCode || referralRecordByClientId.has(u.id)) continue;
+        const referrer = userByRefCode.get(u.referredByCode.toUpperCase());
+        if (!referrer || referrer.id === u.id) continue;
+        const totalDepositedKes = Number((completedDepositsByUserId.get(u.id) || 0).toFixed(2));
+        const hasDeposited = totalDepositedKes > 0;
+        const influencerRevenueKes = hasDeposited
+          ? Number((totalDepositedKes * INFLUENCER_REVENUE_RATE).toFixed(2))
+          : 0;
+        referralRecordByClientId.set(u.id, {
+          id: u.id,
+          referrerId: referrer.id,
+          referralCode: referrer.referralCode,
+          referrerName: referrer.displayName,
+          referrerEmail: referrer.email,
+          referredName: u.displayName,
+          referredEmail: u.email,
+          status: hasDeposited ? 'DEPOSITED' : 'REGISTERED',
+          fraudRiskScore: 0,
+          hasDeposited,
+          totalDepositedKes,
+          influencerRevenueKes,
+          createdAt: u.createdAt.toISOString(),
+        });
+      }
+
+      const enrichedAdminReferrals = Array.from(referralRecordByClientId.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+
+      const influencerMap = new Map<
+        number,
+        {
+          referrerId: number;
+          referrerUid: string;
+          referrerName: string;
+          referrerEmail: string;
+          referralCode: string;
+          totalJoined: number;
+          depositedClientsCount: number;
+          totalClientDepositsKes: number;
+          influencerRevenueKes: number;
+        }
+      >();
+      for (const rec of enrichedAdminReferrals) {
+        const referrer = userById.get(rec.referrerId);
+        if (!referrer) continue;
+        const entry = influencerMap.get(referrer.id) || {
+          referrerId: referrer.id,
+          referrerUid: referrer.uid,
+          referrerName: referrer.displayName,
+          referrerEmail: referrer.email,
+          referralCode: referrer.referralCode,
+          totalJoined: 0,
+          depositedClientsCount: 0,
+          totalClientDepositsKes: 0,
+          influencerRevenueKes: 0,
+        };
+        entry.totalJoined += 1;
+        if (rec.hasDeposited) {
+          entry.depositedClientsCount += 1;
+          entry.totalClientDepositsKes = Number(
+            (entry.totalClientDepositsKes + rec.totalDepositedKes).toFixed(2),
+          );
+          entry.influencerRevenueKes = Number(
+            (entry.totalClientDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+          );
+        }
+        influencerMap.set(referrer.id, entry);
+      }
+
+      const influencerStats = Array.from(influencerMap.values()).sort(
+        (a, b) =>
+          b.influencerRevenueKes - a.influencerRevenueKes ||
+          b.depositedClientsCount - a.depositedClientsCount ||
+          b.totalJoined - a.totalJoined,
+      );
+
+      const totalDepositedReferrals = enrichedAdminReferrals.filter((r) => r.hasDeposited).length;
+      const totalReferredDepositsKes = Number(
+        enrichedAdminReferrals
+          .filter((r) => r.hasDeposited)
+          .reduce((s, r) => s + r.totalDepositedKes, 0)
+          .toFixed(2),
+      );
+      const totalInfluencerRevenueKes = Number(
+        (totalReferredDepositsKes * INFLUENCER_REVENUE_RATE).toFixed(2),
+      );
 
       res.json({
         admin: { id: admin.id, email: admin.email, role: admin.role },
@@ -1383,6 +1668,10 @@ async function startServer() {
           totalSandboxDeposited,
           totalAiReports: allReports.length,
           openTickets: allTickets.filter((t) => t.status === 'OPEN').length,
+          totalReferredUsers: enrichedAdminReferrals.length,
+          totalDepositedReferrals,
+          totalReferredDepositsKes,
+          totalInfluencerRevenueKes,
         },
         engineHealth: aviatorEngine.getHealth(),
         users: allUsers.map((u) => sanitizeUser(u)),
@@ -1391,7 +1680,8 @@ async function startServer() {
         payments: allPayments,
         withdrawals: allWithdrawals,
         promotions: allPromos,
-        referrals: allReferrals,
+        referrals: enrichedAdminReferrals,
+        influencerStats,
         aiReports: allReports,
         compliance: complianceRows[0] ?? null,
         auditLogs: recentAudits,
