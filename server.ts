@@ -904,6 +904,31 @@ async function startServer() {
     }
   });
 
+  app.post('/api/aviator/cancel', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const slot = Number(req.body?.slot) === 2 ? 2 : 1;
+      let uid: string | undefined;
+      let displayName = String(req.body?.guestName || 'Guest Pilot');
+
+      if (req.user) {
+        uid = req.user.uid;
+        displayName = req.user.name || 'Pilot';
+      } else {
+        uid = String(req.body?.guestId || 'guest-session');
+      }
+
+      const result = await aviatorEngine.cancelBet({ uid, displayName, slot });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ refundedStake: result.refundedStake, balanceAfter: result.balanceAfter });
+    } catch (error) {
+      console.error('POST /api/aviator/cancel error:', error);
+      res.status(500).json({ error: 'Unable to cancel bet.' });
+    }
+  });
+
   // =========================================================================
   // CRASH GAMES & CASINO GAMES SERVER SETTLEMENT
   // =========================================================================

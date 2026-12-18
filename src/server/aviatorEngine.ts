@@ -449,6 +449,55 @@ export class AviatorEngine {
     return { ok: true, bet, balanceAfter };
   }
 
+  public async cancelBet(params: {
+    uid?: string;
+    displayName: string;
+    slot: 1 | 2;
+  }): Promise<{ ok: true; refundedStake: number; balanceAfter?: number } | { ok: false; error: string }> {
+    if (this.phase !== 'BETTING') {
+      return { ok: false, error: 'Cannot cancel bet once the aircraft has taken off.' };
+    }
+    const key = `${params.uid || params.displayName}:${params.slot}`;
+    const bet = this.activeBets.get(key);
+    if (!bet || bet.status !== 'ACTIVE') {
+      return { ok: false, error: 'No active bet found to cancel.' };
+    }
+
+    this.activeBets.delete(key);
+    let balanceAfter: number | undefined;
+
+    if (bet.userId) {
+      try {
+        const ledgerRes = await recordDoubleEntry({
+          userId: bet.userId,
+          accountType: bet.accountType,
+          direction: 'CREDIT',
+          amount: bet.stake,
+          referenceType: 'GAME_REFUND',
+          referenceId: `AVIATOR-${this.roundNumber}-S${bet.slot}-CANCEL`,
+          description: `AVIATOR X Round #${this.roundNumber} Cancelled Bet Refund (Slot ${bet.slot})`,
+        });
+        balanceAfter = ledgerRes?.balanceAfter;
+
+        if (bet.dbBetId) {
+          await db
+            .update(gameBets)
+            .set({ status: 'CANCELLED', payout: bet.stake })
+            .where(eq(gameBets.id, bet.dbBetId));
+        }
+      } catch (err) {
+        console.error('Failed refunding cancelled bet:', err);
+      }
+    }
+
+    this.broadcast({
+      type: 'aviator:bets',
+      payload: Array.from(this.activeBets.values()),
+    });
+
+    return { ok: true, refundedStake: bet.stake, balanceAfter };
+  }
+
   public async cashOut(params: {
     uid?: string;
     displayName: string;

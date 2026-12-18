@@ -184,6 +184,15 @@ export function computeLocalNextOddPrediction(
 type SnapshotListener = (snapshot: AviatorSnapshot) => void;
 type CrashListener = (recentCrashes: RecentCrashItem[]) => void;
 type BalanceDeltaListener = (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH') => void;
+type AutoCashoutListener = (bet: ActiveRoundBet) => void;
+
+const SIM_HANDLES = [
+  'd***5', 'k***2', 'm***9', 'b***4', 'j***7', 's***1', 'a***8', 'n***3',
+  'p***6', 'r***0', 't***5', 'w***2', 'e***9', 'c***4', 'o***7', 'v***1',
+  'f***8', 'h***3', 'l***6', 'g***0', 'z***5', 'u***2', 'y***9', 'q***4',
+];
+
+const SIM_STAKES = [10, 20, 50, 100, 150, 200, 250, 500, 1000, 2000, 5000];
 
 class LocalAviatorEngine {
   private running = false;
@@ -196,6 +205,8 @@ class LocalAviatorEngine {
   private phaseStartedAt = Date.now();
   private serverSeedHash = randomHex(32);
   private bets: Map<string, ActiveRoundBet> = new Map();
+  private previousBets: ActiveRoundBet[] = [];
+  private previousCrashMultiplier = 1.74;
   private recentCrashes: RecentCrashItem[] = createInitialHistory(10041);
   private chatMessages: ChatMessage[] = [
     {
@@ -208,6 +219,7 @@ class LocalAviatorEngine {
   private onSnapshot: SnapshotListener | null = null;
   private onCrash: CrashListener | null = null;
   private onBalanceDelta: BalanceDeltaListener | null = null;
+  private onAutoCashout: AutoCashoutListener | null = null;
   private hedgingFactor = 3.0;
   private maxPayoutCapKes = 500000;
 
@@ -226,6 +238,7 @@ class LocalAviatorEngine {
     } catch {
       // Ignore storage errors
     }
+    this.previousCrashMultiplier = this.recentCrashes[0]?.crashMultiplier ?? 1.74;
   }
 
   public getHedgingConfig() {
@@ -265,12 +278,17 @@ class LocalAviatorEngine {
     onSnapshot: SnapshotListener;
     onCrash: CrashListener;
     onBalanceDelta?: BalanceDeltaListener;
+    onAutoCashout?: AutoCashoutListener;
   }) {
-    if (this.running) return;
-    this.running = true;
     this.onSnapshot = handlers.onSnapshot;
     this.onCrash = handlers.onCrash;
     this.onBalanceDelta = handlers.onBalanceDelta ?? null;
+    this.onAutoCashout = handlers.onAutoCashout ?? null;
+    if (this.running) {
+      this.emitSnapshot();
+      return;
+    }
+    this.running = true;
     this.beginBettingPhase();
     this.emitSnapshot();
     this.onCrash?.(this.recentCrashes);
@@ -285,6 +303,13 @@ class LocalAviatorEngine {
     }
   }
 
+  public getPreviousRound(): { crashMultiplier: number; bets: ActiveRoundBet[] } {
+    return {
+      crashMultiplier: this.previousCrashMultiplier,
+      bets: this.previousBets,
+    };
+  }
+
   public getSnapshot(): AviatorSnapshot {
     return {
       phase: this.phase,
@@ -292,7 +317,7 @@ class LocalAviatorEngine {
       multiplier: this.multiplier,
       countdownMs: this.countdownMs,
       serverSeedHash: this.serverSeedHash,
-      connectedClients: 18 + (this.roundNumber % 14),
+      connectedClients: 128 + (this.roundNumber % 47),
       bets: Array.from(this.bets.values()),
       recentCrashes: this.recentCrashes,
       chatMessages: this.chatMessages,
@@ -334,13 +359,16 @@ class LocalAviatorEngine {
       return { ok: false, error: 'Bet already placed for this slot.' };
     }
     const bet: ActiveRoundBet = {
-      betId: `local-bet-${Date.now()}-${params.slot}`,
+      betId: key,
       uid: params.uid,
       displayName: params.displayName,
       slot: params.slot,
-      stake: params.stake,
+      stake: Number(params.stake.toFixed(2)),
       accountType: params.accountType,
-      autoCashoutAt: params.autoCashoutAt && params.autoCashoutAt >= 1.05 ? params.autoCashoutAt : null,
+      autoCashoutAt:
+        params.autoCashoutAt && params.autoCashoutAt >= 1.05
+          ? Number(params.autoCashoutAt.toFixed(2))
+          : null,
       status: 'ACTIVE',
       cashoutMultiplier: null,
       payout: 0,
@@ -348,6 +376,23 @@ class LocalAviatorEngine {
     this.bets.set(key, bet);
     this.emitSnapshot();
     return { ok: true, bet };
+  }
+
+  public cancelBet(params: {
+    uid: string;
+    slot: 1 | 2;
+  }): { ok: true; refundedStake: number; accountType: 'DEMO' | 'SANDBOX_CASH' } | { ok: false; error: string } {
+    if (this.phase !== 'BETTING') {
+      return { ok: false, error: 'Cannot cancel bet after takeoff.' };
+    }
+    const key = `${params.uid}:${params.slot}`;
+    const existing = this.bets.get(key);
+    if (!existing || existing.status !== 'ACTIVE') {
+      return { ok: false, error: 'No active bet to cancel.' };
+    }
+    this.bets.delete(key);
+    this.emitSnapshot();
+    return { ok: true, refundedStake: existing.stake, accountType: existing.accountType };
   }
 
   public cashOut(params: {
@@ -362,7 +407,10 @@ class LocalAviatorEngine {
     if (!bet || bet.status !== 'ACTIVE') {
       return { ok: false, error: 'No active bet found for this slot.' };
     }
-    const payout = Number((bet.stake * this.multiplier).toFixed(2));
+    const payout = Math.min(
+      this.maxPayoutCapKes,
+      Number((bet.stake * this.multiplier).toFixed(2)),
+    );
     bet.status = 'CASHED_OUT';
     bet.cashoutMultiplier = this.multiplier;
     bet.payout = payout;
@@ -370,21 +418,50 @@ class LocalAviatorEngine {
     return { ok: true, bet };
   }
 
+  private seedAmbientPlayers() {
+    const count = 14 + (this.roundNumber % 9);
+    for (let i = 0; i < count; i++) {
+      const handle = SIM_HANDLES[(this.roundNumber + i * 3) % SIM_HANDLES.length];
+      const stake = SIM_STAKES[(this.roundNumber * 5 + i * 7) % SIM_STAKES.length];
+      const targetMult = Number(
+        (1.18 + (((this.roundNumber * 13 + i * 19) % 42) / 10)).toFixed(2),
+      );
+      const simKey = `sim-${this.roundNumber}-${i}:1`;
+      this.bets.set(simKey, {
+        betId: simKey,
+        uid: `sim-${i}`,
+        displayName: handle,
+        slot: 1,
+        stake,
+        accountType: 'DEMO',
+        autoCashoutAt: targetMult,
+        status: 'ACTIVE',
+        cashoutMultiplier: null,
+        payout: 0,
+      });
+    }
+  }
+
   private beginBettingPhase() {
+    if (this.bets.size > 0) {
+      this.previousBets = Array.from(this.bets.values()).map((b) => ({ ...b }));
+      this.previousCrashMultiplier = this.recentCrashes[0]?.crashMultiplier ?? this.crashPoint;
+    }
     this.phase = 'BETTING';
     this.multiplier = 1.0;
-    this.countdownMs = 4500;
+    this.countdownMs = 5000;
     this.phaseStartedAt = Date.now();
     this.serverSeedHash = randomHex(32);
     this.crashPoint = generateCrashMultiplier(this.hedgingFactor);
     this.bets.clear();
+    this.seedAmbientPlayers();
   }
 
   private tick() {
     const elapsed = Date.now() - this.phaseStartedAt;
 
     if (this.phase === 'BETTING') {
-      this.countdownMs = Math.max(0, 4500 - elapsed);
+      this.countdownMs = Math.max(0, 5000 - elapsed);
       if (this.countdownMs <= 0) {
         this.phase = 'FLYING';
         this.multiplier = 1.0;
@@ -406,11 +483,17 @@ class LocalAviatorEngine {
           nextMult >= bet.autoCashoutAt &&
           bet.autoCashoutAt <= this.crashPoint
         ) {
-          const payout = Number((bet.stake * bet.autoCashoutAt).toFixed(2));
+          const payout = Math.min(
+            this.maxPayoutCapKes,
+            Number((bet.stake * bet.autoCashoutAt).toFixed(2)),
+          );
           bet.status = 'CASHED_OUT';
           bet.cashoutMultiplier = bet.autoCashoutAt;
           bet.payout = payout;
-          this.onBalanceDelta?.(payout, bet.accountType);
+          if (!bet.betId.startsWith('sim-')) {
+            this.onBalanceDelta?.(payout, bet.accountType);
+            this.onAutoCashout?.({ ...bet });
+          }
         }
       }
 

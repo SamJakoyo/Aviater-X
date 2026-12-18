@@ -97,21 +97,46 @@ export default function App() {
   });
   const [guestDemoBalance, setGuestDemoBalance] = useState<number>(() => {
     const raw = localStorage.getItem('avx_guest_demo_bal');
-    const parsed = raw ? Number(raw) : 10000;
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10000;
+    const parsed = raw ? Number(raw) : 50000;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 50000;
   });
 
   const wsRef = useRef<WebSocket | null>(null);
   const userUidRef = useRef<string | null>(null);
   userUidRef.current = user?.uid ?? null;
 
-  const handleGuestBalanceChange = (delta: number) => {
+  const handleGuestBalanceChange = useCallback((delta: number) => {
     setGuestDemoBalance((prev) => {
       const next = Math.max(0, Number((prev + delta).toFixed(2)));
       localStorage.setItem('avx_guest_demo_bal', String(next));
       return next;
     });
-  };
+  }, []);
+
+  const handleLocalBalanceChange = useCallback(
+    (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH') => {
+      if (!userUidRef.current) {
+        if (accountType === 'DEMO') {
+          handleGuestBalanceChange(delta);
+        }
+        return;
+      }
+      setUser((prev) => {
+        if (!prev) return prev;
+        if (accountType === 'SANDBOX_CASH') {
+          return {
+            ...prev,
+            sandboxCashBalance: Math.max(0, Number((prev.sandboxCashBalance + delta).toFixed(2))),
+          };
+        }
+        return {
+          ...prev,
+          demoBalance: Math.max(0, Number((prev.demoBalance + delta).toFixed(2))),
+        };
+      });
+    },
+    [handleGuestBalanceChange],
+  );
 
   const fetchAnalytics = useCallback(async () => {
     try {
@@ -384,9 +409,7 @@ export default function App() {
           if (!closed) setAnalytics(computeLocalAnalytics(crashes));
         },
         onBalanceDelta: (delta, acctType) => {
-          if (acctType === 'DEMO' && !userUidRef.current) {
-            handleGuestBalanceChange(delta);
-          }
+          handleLocalBalanceChange(delta, acctType);
         },
       });
     };
@@ -491,7 +514,7 @@ export default function App() {
       wsRef.current?.close();
       localAviatorEngine.stop();
     };
-  }, [fetchAnalytics, refreshUserAccount]);
+  }, [fetchAnalytics, refreshUserAccount, handleLocalBalanceChange]);
 
   // Smooth local countdown interpolation during BETTING phase
   useEffect(() => {
@@ -594,6 +617,7 @@ export default function App() {
           user={user}
           guestDemoBalance={guestDemoBalance}
           onGuestBalanceChange={handleGuestBalanceChange}
+          onLocalBalanceChange={handleLocalBalanceChange}
           onRefreshUser={refreshUserAccount}
           onOpenDeposit={() => setDepositOpen(true)}
           onOpenWithdraw={() => setWithdrawOpen(true)}
