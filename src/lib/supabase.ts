@@ -678,3 +678,28 @@ export async function supabaseAdminUpdateWithdrawal(
   return !error;
 }
 
+export async function supabaseSyncGameBalance(params: {
+  accountType: 'DEMO' | 'SANDBOX_CASH';
+  delta: number;
+  reason?: string;
+}): Promise<{ demoBalance: number; sandboxCashBalance: number } | null> {
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase.rpc('sync_game_balance', {
+      p_account_type: params.accountType,
+      p_delta: Number(params.delta.toFixed(2)),
+      p_reason: params.reason || 'AVIATOR_ROUND',
+    });
+    if (!error && data) {
+      const parsed = data as { demoBalance?: number; sandboxCashBalance?: number };
+      return {
+        demoBalance: Number(parsed.demoBalance ?? 0),
+        sandboxCashBalance: Number(parsed.sandboxCashBalance ?? 0),
+      };
+    }
+  } catch {
+    // RPC may not be installed yet; server /api/wallet/sync-round handles service-role updates
+  }
+  return null;
+}
+

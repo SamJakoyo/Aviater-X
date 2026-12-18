@@ -1,9 +1,11 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
   sendPasswordResetEmail,
+  setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -21,15 +23,32 @@ import {
   supabaseSignInWithGoogle,
   supabaseSignOut,
 } from './supabase.ts';
+import {
+  getAccountWalletRecord,
+  rememberLoginProfile,
+  saveActiveUserSnapshot,
+} from './accountPersistence.ts';
 import type { PaymentTx, UserProfile, WithdrawalRecord } from '../types.ts';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+void setPersistence(auth, browserLocalPersistence).catch(() => undefined);
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 
-// In-memory Bearer token for immediate authenticated calls alongside HttpOnly session cookie
-let memorySessionToken: string | null = null;
+const SESSION_TOKEN_STORAGE_KEY = 'avx_session_token_v1';
+
+function readPersistedSessionToken(): string | null {
+  try {
+    const saved = localStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    return saved && saved.trim() ? saved.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Persistent Bearer token for immediate authenticated calls across reloads alongside HttpOnly cookie
+let memorySessionToken: string | null = readPersistedSessionToken();
 
 const STATIC_ACCOUNTS_KEY = 'avx_static_accounts_v1';
 const STATIC_SESSION_KEY = 'avx_static_session_v1';
@@ -48,16 +67,32 @@ interface StoredStaticAccount {
   user: UserProfile;
 }
 
-export function setSessionToken(token: string | null) {
+export function setSessionToken(token: string | null, persist = true) {
   memorySessionToken = token;
+  try {
+    if (token && persist) {
+      localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+    } else if (!token) {
+      localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function getSessionToken(): string | null {
+  if (memorySessionToken) return memorySessionToken;
+  memorySessionToken = readPersistedSessionToken();
   return memorySessionToken;
 }
 
 export function clearSessionToken() {
   memorySessionToken = null;
+  try {
+    localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export async function parseJsonSafe<T = Record<string, unknown>>(
@@ -641,18 +676,31 @@ export async function registerWithEmail(params: {
     () => fallbackRegisterStaticHost(normalized),
   );
   if (pendingRef) clearPendingReferralCode();
+  saveActiveUserSnapshot(result.user);
   return result;
 }
 
 export async function loginWithEmail(params: {
   email: string;
   password: string;
+  rememberMe?: boolean;
 }): Promise<{ token: string; user: UserProfile }> {
   const email = params.email.trim().toLowerCase();
+  const persistSession = params.rememberMe !== false;
+
+  const finalizeUser = (res: { token: string; user: UserProfile }) => {
+    setSessionToken(res.token, persistSession);
+    if (persistSession) {
+      saveActiveUserSnapshot(res.user);
+    } else {
+      rememberLoginProfile(res.user);
+    }
+    return res;
+  };
+
   if (isSupabaseConfigured) {
     try {
       const result = await supabaseLogin({ email, password: params.password });
-      setSessionToken(result.token);
       // Best-effort sync HttpOnly server session cookie alongside Supabase Bearer JWT
       fetch('/api/auth/firebase-login', {
         method: 'POST',
@@ -664,7 +712,7 @@ export async function loginWithEmail(params: {
         },
         body: '{}',
       }).catch(() => undefined);
-      return result;
+      return finalizeUser(result);
     } catch (sbErr) {
       const msg = sbErr instanceof Error ? sbErr.message : '';
       // If Supabase specifically says email is unconfirmed, surface that immediately so user can resend confirmation
@@ -673,12 +721,13 @@ export async function loginWithEmail(params: {
       }
       // Otherwise try server /api/auth/login so the user gets a real server-verified session token
       try {
-        return await postAuthJson(
+        const res = await postAuthJson(
           '/api/auth/login',
           { email, password: params.password },
           'Sign in failed. Please check your credentials.',
           () => fallbackLoginStaticHost({ email, password: params.password }),
         );
+        return finalizeUser(res);
       } catch (srvErr) {
         if ((srvErr as { needsPasswordSetup?: boolean })?.needsPasswordSetup) {
           throw srvErr;
@@ -689,12 +738,13 @@ export async function loginWithEmail(params: {
   }
 
   try {
-    return await postAuthJson(
+    const res = await postAuthJson(
       '/api/auth/login',
       { email, password: params.password },
       'Sign in failed. Please check your credentials.',
       () => fallbackLoginStaticHost({ email, password: params.password }),
     );
+    return finalizeUser(res);
   } catch (serverErr) {
     // If the user's account was created in Firebase Auth (e.g. from another deployment), verify via Firebase and sync session
     try {
@@ -713,11 +763,19 @@ export async function loginWithEmail(params: {
       });
       const { parsed, rawText } = await parseJsonSafe<{ token?: string; user?: UserProfile }>(syncRes);
       if (isStaticHost404(syncRes, rawText, parsed as Record<string, unknown> | null)) {
-        return await fallbackLoginStaticHost({ email, password: params.password });
+        const fallbackRes = await fallbackLoginStaticHost({ email, password: params.password });
+        return finalizeUser(fallbackRes);
       }
       if (syncRes.ok && parsed?.token && parsed?.user) {
-        setSessionToken(parsed.token);
-        return { token: parsed.token, user: parsed.user };
+        const savedWallet = getAccountWalletRecord(parsed.user.email);
+        const hydratedUser = savedWallet
+          ? {
+              ...parsed.user,
+              demoBalance: parsed.user.demoBalance ?? savedWallet.demoBalance,
+              sandboxCashBalance: parsed.user.sandboxCashBalance ?? savedWallet.sandboxCashBalance,
+            }
+          : parsed.user;
+        return finalizeUser({ token: parsed.token, user: hydratedUser });
       }
     } catch {
       // Firebase Auth also rejected credentials; preserve the original clear server error
@@ -761,6 +819,7 @@ export async function resendConfirmationEmail(email: string): Promise<string> {
 
 export async function logOut(): Promise<void> {
   clearSessionToken();
+  saveActiveUserSnapshot(null);
   if (isSupabaseConfigured) {
     await supabaseSignOut();
   }

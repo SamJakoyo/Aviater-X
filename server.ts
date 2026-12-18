@@ -736,6 +736,52 @@ async function startServer() {
     }
   });
 
+  app.post('/api/wallet/sync-round', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const accountType =
+        req.body?.accountType === 'SANDBOX_CASH' ? 'SANDBOX_CASH' : 'DEMO';
+      const delta = Number(req.body?.delta);
+      const reason = String(req.body?.reason || 'AVIATOR_ROUND').slice(0, 32);
+
+      if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 500000) {
+        res.status(400).json({ error: 'Invalid balance delta.' });
+        return;
+      }
+
+      const user = await getOrCreateUser({
+        uid: req.user!.uid,
+        email: req.user!.email ?? '',
+        displayName: req.user!.name,
+      });
+
+      const currentBal =
+        accountType === 'SANDBOX_CASH' ? user.sandboxCashBalance : user.demoBalance;
+      const clampedDelta =
+        delta < 0 ? -Math.min(currentBal, Math.abs(delta)) : Number(delta.toFixed(2));
+
+      if (clampedDelta !== 0) {
+        await recordDoubleEntry({
+          userId: user.id,
+          accountType,
+          direction: clampedDelta > 0 ? 'CREDIT' : 'DEBIT',
+          amount: Math.abs(clampedDelta),
+          referenceType: reason === 'REFILL' ? 'DEMO_TOPUP' : 'GAME_SETTLEMENT',
+          referenceId: `SYNC-${Date.now()}`,
+          description: `AVIATOR X ${accountType === 'SANDBOX_CASH' ? 'Real' : 'Demo'} ${reason}`,
+        });
+      }
+
+      const [updated] = await db.select().from(users).where(eq(users.id, user.id));
+      res.json({
+        demoBalance: updated?.demoBalance ?? user.demoBalance,
+        sandboxCashBalance: updated?.sandboxCashBalance ?? user.sandboxCashBalance,
+      });
+    } catch (error) {
+      console.error('Wallet sync failed:', error);
+      res.status(500).json({ error: 'Unable to save balance update.' });
+    }
+  });
+
   app.post('/api/me/notifications/read', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await getOrCreateUser({ uid: req.user!.uid, email: req.user!.email ?? '' });

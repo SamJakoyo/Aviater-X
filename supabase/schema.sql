@@ -404,4 +404,60 @@ as $$
   order by p.created_at desc;
 $$;
 
+-- 10. ATOMIC DEMO & REAL GAME BALANCE SYNC RPC
+create or replace function public.sync_game_balance(
+  p_account_type text,
+  p_delta double precision,
+  p_reason text default 'AVIATOR_ROUND'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_profile public.profiles%rowtype;
+  v_next_demo double precision;
+  v_next_real double precision;
+begin
+  if v_uid is null then
+    raise exception 'Unauthorized';
+  end if;
+  if p_account_type not in ('DEMO', 'SANDBOX_CASH') then
+    raise exception 'Invalid account type';
+  end if;
+  if p_delta is null or abs(p_delta) > 500000 then
+    raise exception 'Balance delta out of allowed bounds';
+  end if;
+
+  select * into v_profile from public.profiles where id = v_uid for update;
+  if not found then
+    raise exception 'Profile not found';
+  end if;
+
+  v_next_demo := v_profile.demo_balance;
+  v_next_real := v_profile.real_balance;
+
+  if p_account_type = 'SANDBOX_CASH' then
+    v_next_real := greatest(0, round((v_profile.real_balance + p_delta)::numeric, 2)::double precision);
+    update public.profiles
+       set real_balance = v_next_real,
+           updated_at = now()
+     where id = v_uid;
+  else
+    v_next_demo := greatest(0, round((v_profile.demo_balance + p_delta)::numeric, 2)::double precision);
+    update public.profiles
+       set demo_balance = v_next_demo,
+           updated_at = now()
+     where id = v_uid;
+  end if;
+
+  return jsonb_build_object(
+    'demoBalance', v_next_demo,
+    'sandboxCashBalance', v_next_real
+  );
+end;
+$$;
+
 

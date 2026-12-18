@@ -18,6 +18,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { authFetch, extractErrorMessage, isStaticHost404, parseJsonSafe } from '../lib/firebase.ts';
+import { getAccountWalletRecord, updateAccountPreferences } from '../lib/accountPersistence.ts';
 import { soundEngine } from '../lib/audio.ts';
 import { computeLocalNextOddPrediction, localAviatorEngine } from '../lib/localAviatorEngine.ts';
 import type { ActiveRoundBet, AviatorSnapshot, NextOddPrediction, UserProfile } from '../types.ts';
@@ -27,7 +28,7 @@ interface AviatorGameViewProps {
   user: UserProfile | null;
   guestDemoBalance: number;
   onGuestBalanceChange: (delta: number) => void;
-  onLocalBalanceChange: (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH') => void;
+  onLocalBalanceChange: (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH', reason?: string) => void;
   onRefreshUser: () => Promise<void>;
   onOpenDeposit: () => void;
   onOpenWithdraw: () => void;
@@ -569,16 +570,47 @@ export default function AviatorGameView({
     (slot: 1 | 2, nextStake: number) => {
       const clamped = Math.max(10, Math.min(50000, Number(nextStake.toFixed(2))));
       updateSlot(slot, { stake: clamped, stakeInput: clamped.toFixed(2) });
+      const prefKey = user?.email || guestId;
+      updateAccountPreferences(prefKey, slot === 1 ? { slot1Stake: clamped } : { slot2Stake: clamped });
     },
-    [updateSlot],
+    [updateSlot, user?.email, guestId],
   );
 
-  // Auto-switch back to DEMO if signed out
+  // Restore saved play mode (Fun Mode vs Real) & slot stakes whenever the signed-in account changes
   useEffect(() => {
-    if (!user && accountType === 'SANDBOX_CASH') {
+    if (!user) {
       setAccountType('DEMO');
+      return;
     }
-  }, [user, accountType]);
+    const saved = getAccountWalletRecord(user.email);
+    if (saved) {
+      setAccountType(saved.preferredMode === 'SANDBOX_CASH' ? 'SANDBOX_CASH' : 'DEMO');
+      if (typeof saved.slot1Stake === 'number' && saved.slot1Stake >= 10) {
+        updateSlot(1, { stake: saved.slot1Stake, stakeInput: saved.slot1Stake.toFixed(2) });
+      }
+      if (typeof saved.slot2Stake === 'number' && saved.slot2Stake >= 10) {
+        updateSlot(2, { stake: saved.slot2Stake, stakeInput: saved.slot2Stake.toFixed(2) });
+      }
+    }
+  }, [user?.uid, user?.email, updateSlot]);
+
+  const handleSwitchAccountType = useCallback(
+    (nextMode: 'DEMO' | 'SANDBOX_CASH') => {
+      if (nextMode === 'SANDBOX_CASH' && !user) {
+        setNotice({
+          type: 'err',
+          text: 'Sign in and deposit via M-PESA to play with Real KES.',
+          action: 'deposit',
+        });
+        return;
+      }
+      setAccountType(nextMode);
+      if (user?.email) {
+        updateAccountPreferences(user.email, { preferredMode: nextMode });
+      }
+    },
+    [user],
+  );
 
   // Track previous round bets for the "Previous" tab & play audio cues on phase change
   useEffect(() => {
@@ -1012,7 +1044,7 @@ export default function AviatorGameView({
             <div className="flex items-center p-0.5 rounded-full bg-[#111214] border border-[#2C2D30] text-[11px]">
               <button
                 type="button"
-                onClick={() => setAccountType('DEMO')}
+                onClick={() => handleSwitchAccountType('DEMO')}
                 className={`px-2.5 py-0.5 rounded-full font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   accountType === 'DEMO'
                     ? 'bg-[#D9820B] text-white'
@@ -1023,17 +1055,7 @@ export default function AviatorGameView({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (!user) {
-                    setNotice({
-                      type: 'err',
-                      text: 'Sign in and deposit via M-PESA to play with Real KES.',
-                      action: 'deposit',
-                    });
-                    return;
-                  }
-                  setAccountType('SANDBOX_CASH');
-                }}
+                onClick={() => handleSwitchAccountType('SANDBOX_CASH')}
                 className={`px-2.5 py-0.5 rounded-full font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   accountType === 'SANDBOX_CASH'
                     ? 'bg-[#28A909] text-white'

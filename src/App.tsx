@@ -19,7 +19,14 @@ import {
   isSupabaseConfigured,
   onSupabaseAuthChange,
   supabaseLoadSessionData,
+  supabaseSyncGameBalance,
 } from './lib/supabase.ts';
+import {
+  getAccountWalletRecord,
+  loadActiveUserSnapshot,
+  saveAccountWalletSnapshot,
+  saveActiveUserSnapshot,
+} from './lib/accountPersistence.ts';
 import { computeLocalAnalytics, localAviatorEngine } from './lib/localAviatorEngine.ts';
 import { trackPageView } from './lib/siteAnalytics.ts';
 import Navbar from './components/Navbar.tsx';
@@ -66,7 +73,7 @@ export default function App() {
   const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  const [user, setUser] = useState<UserProfile | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(() => loadActiveUserSnapshot());
   const [compliance, setCompliance] = useState<ComplianceConfig | null>(null);
   const [promotions, setPromotions] = useState<PromoCampaign[]>([]);
   const [faqs, setFaqs] = useState<{ q: string; a: string }[]>([]);
@@ -114,26 +121,75 @@ export default function App() {
   }, []);
 
   const handleLocalBalanceChange = useCallback(
-    (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH') => {
+    (delta: number, accountType: 'DEMO' | 'SANDBOX_CASH', reason = 'AVIATOR_ROUND') => {
+      if (!Number.isFinite(delta) || delta === 0) return;
+
       if (!userUidRef.current) {
         if (accountType === 'DEMO') {
           handleGuestBalanceChange(delta);
         }
         return;
       }
+
       setUser((prev) => {
         if (!prev) return prev;
-        if (accountType === 'SANDBOX_CASH') {
-          return {
-            ...prev,
-            sandboxCashBalance: Math.max(0, Number((prev.sandboxCashBalance + delta).toFixed(2))),
-          };
-        }
-        return {
-          ...prev,
-          demoBalance: Math.max(0, Number((prev.demoBalance + delta).toFixed(2))),
-        };
+        const nextUser: UserProfile =
+          accountType === 'SANDBOX_CASH'
+            ? {
+                ...prev,
+                sandboxCashBalance: Math.max(
+                  0,
+                  Number((prev.sandboxCashBalance + delta).toFixed(2)),
+                ),
+              }
+            : {
+                ...prev,
+                demoBalance: Math.max(0, Number((prev.demoBalance + delta).toFixed(2))),
+              };
+        saveActiveUserSnapshot(nextUser);
+        return nextUser;
       });
+
+      // Persist asynchronously to server database (Cloud SQL / Supabase / signed cookie)
+      void authFetch('/api/wallet/sync-round', {
+        method: 'POST',
+        body: JSON.stringify({
+          accountType,
+          delta: Number(delta.toFixed(2)),
+          reason,
+        }),
+      })
+        .then(async (res) => {
+          const { parsed, rawText } = await parseJsonSafe<{
+            demoBalance?: number;
+            sandboxCashBalance?: number;
+          }>(res);
+          if (isStaticHost404(res, rawText, parsed as Record<string, unknown> | null)) {
+            if (isSupabaseConfigured) {
+              await supabaseSyncGameBalance({ accountType, delta, reason });
+            }
+            return;
+          }
+          if (res.ok && parsed && typeof parsed.demoBalance === 'number') {
+            setUser((prev) => {
+              if (!prev) return prev;
+              const synced: UserProfile = {
+                ...prev,
+                demoBalance: parsed.demoBalance ?? prev.demoBalance,
+                sandboxCashBalance: parsed.sandboxCashBalance ?? prev.sandboxCashBalance,
+              };
+              saveActiveUserSnapshot(synced);
+              return synced;
+            });
+          } else if (isSupabaseConfigured) {
+            await supabaseSyncGameBalance({ accountType, delta, reason });
+          }
+        })
+        .catch(() => {
+          if (isSupabaseConfigured) {
+            void supabaseSyncGameBalance({ accountType, delta, reason });
+          }
+        });
     },
     [handleGuestBalanceChange],
   );
@@ -163,11 +219,21 @@ export default function App() {
         if (!sb) {
           const fallbackUser = getFallbackSessionUser();
           if (fallbackUser) {
-            setUser(fallbackUser);
+            const savedWallet = getAccountWalletRecord(fallbackUser.email);
+            const hydrated = savedWallet
+              ? {
+                  ...fallbackUser,
+                  demoBalance: savedWallet.demoBalance,
+                  sandboxCashBalance: savedWallet.sandboxCashBalance,
+                }
+              : fallbackUser;
+            setUser(hydrated);
+            saveActiveUserSnapshot(hydrated);
             setPayments(getFallbackPayments(fallbackUser.email));
             setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
           } else if (!getSessionToken()) {
             setUser(null);
+            saveActiveUserSnapshot(null);
             setPayments([]);
             setWithdrawals([]);
             setReferralsList([]);
@@ -181,6 +247,7 @@ export default function App() {
           return;
         }
         setUser(sb.user);
+        saveActiveUserSnapshot(sb.user);
         setPayments(sb.payments);
         setWithdrawals(sb.withdrawals);
         setReferralsList(sb.referrals);
@@ -212,6 +279,7 @@ export default function App() {
       if (res.status === 401) {
         if (!getSessionToken() && !auth.currentUser) {
           setUser(null);
+          saveActiveUserSnapshot(null);
           setBets([]);
           setPayments([]);
           setWithdrawals([]);
@@ -241,7 +309,16 @@ export default function App() {
       if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
         const fallbackUser = getFallbackSessionUser();
         if (fallbackUser) {
-          setUser(fallbackUser);
+          const savedWallet = getAccountWalletRecord(fallbackUser.email);
+          const hydrated = savedWallet
+            ? {
+                ...fallbackUser,
+                demoBalance: savedWallet.demoBalance,
+                sandboxCashBalance: savedWallet.sandboxCashBalance,
+              }
+            : fallbackUser;
+          setUser(hydrated);
+          saveActiveUserSnapshot(hydrated);
           setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
           setPayments(getFallbackPayments(fallbackUser.email));
         }
@@ -250,6 +327,8 @@ export default function App() {
 
       if (!res.ok || !data?.user) return;
       setUser(data.user);
+      saveActiveUserSnapshot(data.user);
+      saveAccountWalletSnapshot(data.user);
       setBets(data.bets || []);
       setPayments(data.payments || []);
       setWithdrawals(data.withdrawals || []);
@@ -272,7 +351,16 @@ export default function App() {
     } catch {
       const fallbackUser = getFallbackSessionUser();
       if (fallbackUser) {
-        setUser(fallbackUser);
+        const savedWallet = getAccountWalletRecord(fallbackUser.email);
+        const hydrated = savedWallet
+          ? {
+              ...fallbackUser,
+              demoBalance: savedWallet.demoBalance,
+              sandboxCashBalance: savedWallet.sandboxCashBalance,
+            }
+          : fallbackUser;
+        setUser(hydrated);
+        saveActiveUserSnapshot(hydrated);
         setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
         setPayments(getFallbackPayments(fallbackUser.email));
       }

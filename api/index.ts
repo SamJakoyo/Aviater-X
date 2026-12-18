@@ -140,6 +140,8 @@ interface ServerlessAccountRecord {
   phone: string | null;
   salt: string;
   passwordHash: string;
+  demoBalance?: number;
+  realBalance?: number;
   createdAt: string;
 }
 
@@ -967,6 +969,8 @@ app.post('/api/auth/login', async (req, res) => {
       source: 'session',
     }),
     phone: record.phone,
+    demoBalance: typeof record.demoBalance === 'number' ? record.demoBalance : 50000,
+    sandboxCashBalance: typeof record.realBalance === 'number' ? record.realBalance : 0,
   };
   const sessionTok = signSessionToken({ uid: user.uid, email: user.email, name: user.displayName });
   setSessionCookie(res, sessionTok);
@@ -1004,6 +1008,14 @@ app.get('/api/me', async (req, res) => {
   }
 
   let userProfile = buildDefaultUserProfile(identity);
+  const memAcct = serverlessAccounts.get(identity.email);
+  const cookieAcct = readAccountCookie(req);
+  const savedRec = memAcct || (cookieAcct?.email === identity.email ? cookieAcct : null);
+  if (savedRec) {
+    if (typeof savedRec.demoBalance === 'number') userProfile.demoBalance = savedRec.demoBalance;
+    if (typeof savedRec.realBalance === 'number') userProfile.sandboxCashBalance = savedRec.realBalance;
+    if (savedRec.phone) userProfile.phone = savedRec.phone;
+  }
   let payments: unknown[] = [];
   let withdrawals: unknown[] = [];
   let referralsList: {
@@ -1182,6 +1194,104 @@ app.get('/api/me', async (req, res) => {
       influencerRevenueKes,
     },
   });
+});
+
+// Persist Demo and Real account balance updates per user (Supabase PostgreSQL + signed cookie fallback)
+app.post('/api/wallet/sync-round', async (req, res) => {
+  const identity = await resolveIdentity(req);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Sign in required.' });
+    return;
+  }
+
+  const accountType = req.body?.accountType === 'SANDBOX_CASH' ? 'SANDBOX_CASH' : 'DEMO';
+  const delta = Number(req.body?.delta);
+  if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 500000) {
+    res.status(400).json({ error: 'Invalid balance delta.' });
+    return;
+  }
+
+  if (isSupabaseEnabled) {
+    // Prefer service-role atomic read-modify-write so RLS never blocks authenticated balance sync
+    if (SUPABASE_SERVICE_KEY) {
+      const sbAdmin = createSupabaseForRequest();
+      if (sbAdmin) {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('id, demo_balance, real_balance')
+          .eq('id', identity.uid)
+          .maybeSingle();
+
+        if (prof) {
+          const curDemo = Number(prof.demo_balance ?? 50000);
+          const curReal = Number(prof.real_balance ?? 0);
+          const nextDemo =
+            accountType === 'DEMO'
+              ? Math.max(0, Number((curDemo + delta).toFixed(2)))
+              : curDemo;
+          const nextReal =
+            accountType === 'SANDBOX_CASH'
+              ? Math.max(0, Number((curReal + delta).toFixed(2)))
+              : curReal;
+
+          const { error: updErr } = await sbAdmin
+            .from('profiles')
+            .update({
+              demo_balance: nextDemo,
+              real_balance: nextReal,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', identity.uid);
+
+          if (!updErr) {
+            res.json({ demoBalance: nextDemo, sandboxCashBalance: nextReal });
+            return;
+          }
+        }
+      }
+    }
+
+    // Fallback to SECURITY DEFINER RPC via caller JWT
+    const sbUser = createSupabaseForRequest(identity.accessToken);
+    if (sbUser) {
+      const { data: rpcData, error: rpcErr } = await sbUser.rpc('sync_game_balance', {
+        p_account_type: accountType,
+        p_delta: Number(delta.toFixed(2)),
+        p_reason: String(req.body?.reason || 'AVIATOR_ROUND').slice(0, 32),
+      });
+      if (!rpcErr && rpcData) {
+        const parsed = rpcData as { demoBalance?: number; sandboxCashBalance?: number };
+        res.json({
+          demoBalance: Number(parsed.demoBalance ?? 50000),
+          sandboxCashBalance: Number(parsed.sandboxCashBalance ?? 0),
+        });
+        return;
+      }
+    }
+  }
+
+  // Fallback for serverless cookie/memory accounts
+  const memRec = serverlessAccounts.get(identity.email);
+  const cookieRec = readAccountCookie(req);
+  const existing = memRec || (cookieRec?.email === identity.email ? cookieRec : null);
+  const curDemo = typeof existing?.demoBalance === 'number' ? existing.demoBalance : 50000;
+  const curReal = typeof existing?.realBalance === 'number' ? existing.realBalance : 0;
+  const nextDemo =
+    accountType === 'DEMO' ? Math.max(0, Number((curDemo + delta).toFixed(2))) : curDemo;
+  const nextReal =
+    accountType === 'SANDBOX_CASH' ? Math.max(0, Number((curReal + delta).toFixed(2))) : curReal;
+
+  if (existing) {
+    const updatedRec: ServerlessAccountRecord = {
+      ...existing,
+      demoBalance: nextDemo,
+      realBalance: nextReal,
+    };
+    serverlessAccounts.set(identity.email, updatedRec);
+    setAccountCookie(res, updatedRec);
+  }
+
+  res.json({ demoBalance: nextDemo, sandboxCashBalance: nextReal });
 });
 
 app.post('/api/referrals/apply', async (req, res) => {

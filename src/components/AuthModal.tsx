@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { X, Mail, Lock, User, Phone, Loader2, AlertCircle, CheckCircle2, Eye, EyeOff, FileText } from 'lucide-react';
 import {
   loginWithEmail,
@@ -6,6 +6,12 @@ import {
   requestPasswordReset,
   resendConfirmationEmail,
 } from '../lib/firebase.ts';
+import {
+  getLastLoginEmail,
+  getSavedLoginProfiles,
+  removeSavedLoginProfile,
+  type SavedLoginProfile,
+} from '../lib/accountPersistence.ts';
 import { WEBSITE_TERMS_SECTIONS } from '../lib/termsAndRules.ts';
 import type { UserProfile } from '../types.ts';
 
@@ -17,19 +23,38 @@ interface AuthModalProps {
 
 export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(() => getLastLoginEmail());
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
+  const [savedProfiles, setSavedProfiles] = useState<SavedLoginProfile[]>(() =>
+    getSavedLoginProfiles(),
+  );
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsPasswordSetup, setNeedsPasswordSetup] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(() => {
+    try {
+      return Boolean(localStorage.getItem('avx_terms_accepted_at'));
+    } catch {
+      return false;
+    }
+  });
   const [termsHighlight, setTermsHighlight] = useState(false);
   const [showTerms, setShowTerms] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setSavedProfiles(getSavedLoginProfiles());
+    const lastEmail = getLastLoginEmail();
+    if (lastEmail && !email) {
+      setEmail(lastEmail);
+    }
+  }, [open, email]);
 
   if (!open) return null;
 
@@ -126,8 +151,10 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
           : await loginWithEmail({
               email: trimmedEmail,
               password,
+              rememberMe,
             });
       localStorage.setItem('avx_terms_accepted_at', new Date().toISOString());
+      setSavedProfiles(getSavedLoginProfiles());
       await onAuthenticated(result.user);
       setPassword('');
       onClose();
@@ -245,6 +272,50 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
             </div>
           )}
 
+          {mode === 'login' && savedProfiles.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-[#9299A6]">Saved Accounts on This Device</div>
+              <div className="flex flex-wrap gap-1.5">
+                {savedProfiles.map((prof) => {
+                  const selected = email.trim().toLowerCase() === prof.email.toLowerCase();
+                  return (
+                    <div
+                      key={prof.email}
+                      className={`inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border text-xs transition-colors ${
+                        selected
+                          ? 'bg-[#F12E3B]/15 border-[#F12E3B]/60 text-white'
+                          : 'bg-[#080A10] border-white/10 text-[#C5CAD3] hover:border-white/25'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmail(prof.email);
+                          setError(null);
+                        }}
+                        className="flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <span className="w-4 h-4 rounded-full bg-[#F12E3B]/80 text-[10px] font-bold text-white flex items-center justify-center shrink-0">
+                          {prof.displayName.charAt(0).toUpperCase()}
+                        </span>
+                        <span className="max-w-[160px] truncate">{prof.email}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSavedProfiles(removeSavedLoginProfile(prof.email))}
+                        className="p-0.5 text-[#9299A6] hover:text-white cursor-pointer"
+                        title={`Remove ${prof.email}`}
+                        aria-label={`Remove saved account ${prof.email}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-3.5">
             {mode === 'register' && (
               <>
@@ -287,8 +358,9 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                 <Mail className="w-4 h-4 text-[#9299A6] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="email"
+                  name="email"
                   required
-                  autoComplete="email"
+                  autoComplete="username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@example.com"
@@ -319,6 +391,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                   <Lock className="w-4 h-4 text-[#9299A6] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type={showPassword ? 'text' : 'password'}
+                    name="password"
                     required
                     minLength={6}
                     autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
@@ -337,6 +410,18 @@ export default function AuthModal({ open, onClose, onAuthenticated }: AuthModalP
                   </button>
                 </div>
               </div>
+            )}
+
+            {mode === 'login' && (
+              <label className="flex items-center gap-2 text-xs text-[#C5CAD3] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="h-4 w-4 rounded border-white/25 bg-[#111522] accent-[#28A909] cursor-pointer"
+                />
+                <span>Keep me signed in and remember this account on this device</span>
+              </label>
             )}
 
             {mode !== 'reset' && (
