@@ -1,9 +1,12 @@
-import type { UserProfile } from '../types.ts';
+import type { NavView, UserProfile } from '../types.ts';
 
 const ACCOUNT_WALLETS_KEY = 'avx_account_wallets_v2';
 const SAVED_PROFILES_KEY = 'avx_saved_login_profiles_v1';
 const LAST_LOGIN_EMAIL_KEY = 'avx_last_login_email_v1';
 const ACTIVE_USER_SNAPSHOT_KEY = 'avx_last_active_user_v1';
+const ACTIVE_SESSION_USER_KEY = 'avx_session_active_user_v1';
+const ACCOUNT_TOKENS_KEY = 'avx_account_tokens_v1';
+const ACTIVE_VIEW_KEY = 'avx_active_view_v1';
 
 export interface AccountWalletRecord {
   uid: string;
@@ -14,6 +17,8 @@ export interface AccountWalletRecord {
   slot1Stake?: number;
   slot2Stake?: number;
   updatedAt: number;
+  lastServerSyncAt?: number;
+  dirty?: boolean;
 }
 
 export interface SavedLoginProfile {
@@ -21,6 +26,11 @@ export interface SavedLoginProfile {
   displayName: string;
   phone: string | null;
   lastLoginAt: string;
+}
+
+interface StoredAccountTokenEntry {
+  token: string;
+  savedAt: number;
 }
 
 function normalizeEmail(email: string): string {
@@ -57,15 +67,20 @@ export function getAccountWalletRecord(emailOrUid: string): AccountWalletRecord 
 
 export function saveAccountWalletSnapshot(
   user: Pick<UserProfile, 'uid' | 'email' | 'demoBalance' | 'sandboxCashBalance'>,
-  overrides?: Partial<Pick<AccountWalletRecord, 'preferredMode' | 'slot1Stake' | 'slot2Stake'>>,
+  overrides?: Partial<
+    Pick<
+      AccountWalletRecord,
+      'preferredMode' | 'slot1Stake' | 'slot2Stake' | 'dirty' | 'lastServerSyncAt'
+    >
+  >,
 ): AccountWalletRecord {
   const map = readWalletMap();
   const key = normalizeEmail(user.email || user.uid);
   const existing = map[key];
   const next: AccountWalletRecord = {
-    uid: user.uid,
-    email: normalizeEmail(user.email),
-    demoBalance: Math.max(0, Number(Number(user.demoBalance ?? existing?.demoBalance ?? 50000).toFixed(2))),
+    uid: user.uid || existing?.uid || key,
+    email: normalizeEmail(user.email || existing?.email || key),
+    demoBalance: Math.max(0, Number(Number(user.demoBalance ?? existing?.demoBalance ?? 10000).toFixed(2))),
     sandboxCashBalance: Math.max(
       0,
       Number(Number(user.sandboxCashBalance ?? existing?.sandboxCashBalance ?? 0).toFixed(2)),
@@ -74,10 +89,71 @@ export function saveAccountWalletSnapshot(
     slot1Stake: overrides?.slot1Stake ?? existing?.slot1Stake,
     slot2Stake: overrides?.slot2Stake ?? existing?.slot2Stake,
     updatedAt: Date.now(),
+    lastServerSyncAt: overrides?.lastServerSyncAt ?? existing?.lastServerSyncAt,
+    dirty: overrides?.dirty ?? existing?.dirty ?? false,
   };
   map[key] = next;
   writeWalletMap(map);
   return next;
+}
+
+/**
+ * Reconciles a user profile returned from the server with that account's locally saved wallet.
+ * - When `authoritative` is true (Supabase / PostgreSQL / Cloud SQL), trusts server balances
+ *   unless a local bet/deposit mutation occurred within the last 4 seconds and is still syncing.
+ * - When `authoritative` is false (ephemeral serverless memory / static fallback), preserves
+ *   the account's saved demo & real balances from localStorage so page refreshes never wipe them.
+ */
+export function reconcileUserWithLocalWallet(
+  serverUser: UserProfile,
+  options: { authoritative?: boolean } = {},
+): UserProfile {
+  const existing = getAccountWalletRecord(serverUser.email || serverUser.uid);
+  const now = Date.now();
+  const hasVeryRecentLocalMutation = Boolean(
+    existing?.dirty && existing.updatedAt && now - existing.updatedAt < 4500,
+  );
+
+  if (options.authoritative) {
+    if (hasVeryRecentLocalMutation && existing) {
+      return {
+        ...serverUser,
+        demoBalance: existing.demoBalance,
+        sandboxCashBalance: existing.sandboxCashBalance,
+      };
+    }
+    const merged: UserProfile = {
+      ...serverUser,
+      demoBalance: Math.max(0, Number(Number(serverUser.demoBalance ?? 10000).toFixed(2))),
+      sandboxCashBalance: Math.max(0, Number(Number(serverUser.sandboxCashBalance ?? 0).toFixed(2))),
+    };
+    saveAccountWalletSnapshot(merged, { dirty: false, lastServerSyncAt: now });
+    return merged;
+  }
+
+  // Non-authoritative (ephemeral serverless memory): never let cold-start defaults overwrite saved account funds
+  if (existing) {
+    const serverDemo = Number(serverUser.demoBalance ?? 10000);
+    const serverReal = Number(serverUser.sandboxCashBalance ?? 0);
+    const isLikelyDefaultServer = serverDemo === 10000 && serverReal === 0;
+    const demoBalance =
+      existing.dirty || isLikelyDefaultServer ? existing.demoBalance : serverDemo;
+    const sandboxCashBalance =
+      existing.dirty || (serverReal === 0 && existing.sandboxCashBalance > 0)
+        ? existing.sandboxCashBalance
+        : Math.max(serverReal, existing.sandboxCashBalance);
+
+    const hydrated: UserProfile = {
+      ...serverUser,
+      demoBalance: Math.max(0, Number(demoBalance.toFixed(2))),
+      sandboxCashBalance: Math.max(0, Number(sandboxCashBalance.toFixed(2))),
+    };
+    saveAccountWalletSnapshot(hydrated, { dirty: existing.dirty });
+    return hydrated;
+  }
+
+  saveAccountWalletSnapshot(serverUser, { dirty: false });
+  return serverUser;
 }
 
 export function updateAccountPreferences(
@@ -90,7 +166,7 @@ export function updateAccountPreferences(
   const existing = map[key] || {
     uid: emailOrUid,
     email: key,
-    demoBalance: 50000,
+    demoBalance: 10000,
     sandboxCashBalance: 0,
     preferredMode: 'DEMO' as const,
     updatedAt: Date.now(),
@@ -151,6 +227,11 @@ export function removeSavedLoginProfile(email: string): SavedLoginProfile[] {
         localStorage.removeItem(LAST_LOGIN_EMAIL_KEY);
       }
     }
+    const tokenMap = readAccountTokenMap();
+    if (tokenMap[target]) {
+      delete tokenMap[target];
+      writeAccountTokenMap(tokenMap);
+    }
   } catch {
     // Ignore storage errors
   }
@@ -165,14 +246,79 @@ export function getLastLoginEmail(): string {
   }
 }
 
-export function saveActiveUserSnapshot(user: UserProfile | null): void {
+function readAccountTokenMap(): Record<string, StoredAccountTokenEntry> {
+  try {
+    const raw = localStorage.getItem(ACCOUNT_TOKENS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, StoredAccountTokenEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAccountTokenMap(map: Record<string, StoredAccountTokenEntry>): void {
+  try {
+    localStorage.setItem(ACCOUNT_TOKENS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function saveAccountSessionToken(email: string, token: string): void {
+  const key = normalizeEmail(email);
+  if (!key || !token || token.startsWith('static_')) return;
+  const map = readAccountTokenMap();
+  map[key] = { token, savedAt: Date.now() };
+  // Keep at most 8 remembered accounts
+  const entries = Object.entries(map)
+    .sort((a, b) => b[1].savedAt - a[1].savedAt)
+    .slice(0, 8);
+  writeAccountTokenMap(Object.fromEntries(entries));
+}
+
+export function getAccountSessionToken(email: string): string | null {
+  const key = normalizeEmail(email);
+  if (!key) return null;
+  const entry = readAccountTokenMap()[key];
+  if (!entry?.token) return null;
+  // Drop tokens older than 7 days
+  if (Date.now() - entry.savedAt > 7 * 24 * 60 * 60 * 1000) return null;
+  return entry.token;
+}
+
+export function clearAccountSessionToken(email?: string): void {
+  if (!email) return;
+  const key = normalizeEmail(email);
+  const map = readAccountTokenMap();
+  if (map[key]) {
+    delete map[key];
+    writeAccountTokenMap(map);
+  }
+}
+
+export function saveActiveUserSnapshot(
+  user: UserProfile | null,
+  options?: { persist?: boolean; dirty?: boolean; lastServerSyncAt?: number },
+): void {
+  const persist = options?.persist !== false;
   try {
     if (!user) {
       localStorage.removeItem(ACTIVE_USER_SNAPSHOT_KEY);
+      sessionStorage.removeItem(ACTIVE_SESSION_USER_KEY);
       return;
     }
-    localStorage.setItem(ACTIVE_USER_SNAPSHOT_KEY, JSON.stringify(user));
-    saveAccountWalletSnapshot(user);
+    const serialized = JSON.stringify(user);
+    sessionStorage.setItem(ACTIVE_SESSION_USER_KEY, serialized);
+    if (persist) {
+      localStorage.setItem(ACTIVE_USER_SNAPSHOT_KEY, serialized);
+    } else {
+      localStorage.removeItem(ACTIVE_USER_SNAPSHOT_KEY);
+    }
+    saveAccountWalletSnapshot(user, {
+      dirty: options?.dirty,
+      lastServerSyncAt: options?.lastServerSyncAt,
+    });
     rememberLoginProfile(user);
   } catch {
     // Ignore storage errors
@@ -181,11 +327,13 @@ export function saveActiveUserSnapshot(user: UserProfile | null): void {
 
 export function loadActiveUserSnapshot(): UserProfile | null {
   try {
-    const raw = localStorage.getItem(ACTIVE_USER_SNAPSHOT_KEY);
+    const raw =
+      sessionStorage.getItem(ACTIVE_SESSION_USER_KEY) ||
+      localStorage.getItem(ACTIVE_USER_SNAPSHOT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as UserProfile;
     if (!parsed?.uid || !parsed?.email) return null;
-    const wallet = getAccountWalletRecord(parsed.email);
+    const wallet = getAccountWalletRecord(parsed.email || parsed.uid);
     if (wallet) {
       return {
         ...parsed,
@@ -198,3 +346,50 @@ export function loadActiveUserSnapshot(): UserProfile | null {
     return null;
   }
 }
+
+const VALID_VIEWS: Set<NavView> = new Set([
+  'home',
+  'dashboard',
+  'aviator',
+  'ai',
+  'history',
+  'promotions',
+  'referrals',
+  'profile',
+  'support',
+  'admin',
+]);
+
+export function saveActiveView(view: NavView): void {
+  try {
+    sessionStorage.setItem(ACTIVE_VIEW_KEY, view);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadActiveView(defaultView: NavView = 'home'): NavView {
+  try {
+    const saved = sessionStorage.getItem(ACTIVE_VIEW_KEY) as NavView | null;
+    return saved && VALID_VIEWS.has(saved) ? saved : defaultView;
+  } catch {
+    return defaultView;
+  }
+}
+
+export function subscribeCrossTabAccountSync(
+  onSync: (updatedUser: UserProfile | null) => void,
+): () => void {
+  const handleStorage = (ev: StorageEvent) => {
+    if (
+      ev.key === ACTIVE_USER_SNAPSHOT_KEY ||
+      ev.key === ACCOUNT_WALLETS_KEY ||
+      ev.key === 'avx_session_token_v1'
+    ) {
+      onSync(loadActiveUserSnapshot());
+    }
+  };
+  window.addEventListener('storage', handleStorage);
+  return () => window.removeEventListener('storage', handleStorage);
+}
+

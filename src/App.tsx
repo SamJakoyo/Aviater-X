@@ -24,8 +24,12 @@ import {
 import {
   getAccountWalletRecord,
   loadActiveUserSnapshot,
+  loadActiveView,
+  reconcileUserWithLocalWallet,
   saveAccountWalletSnapshot,
   saveActiveUserSnapshot,
+  saveActiveView,
+  subscribeCrossTabAccountSync,
 } from './lib/accountPersistence.ts';
 import { computeLocalAnalytics, localAviatorEngine } from './lib/localAviatorEngine.ts';
 import { trackPageView } from './lib/siteAnalytics.ts';
@@ -68,7 +72,7 @@ const INITIAL_AVIATOR: AviatorSnapshot = {
 };
 
 export default function App() {
-  const [activeView, setActiveView] = useState<NavView>('home');
+  const [activeView, setActiveView] = useState<NavView>(() => loadActiveView('home'));
   const [depositOpen, setDepositOpen] = useState(false);
   const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -146,7 +150,7 @@ export default function App() {
                 ...prev,
                 demoBalance: Math.max(0, Number((prev.demoBalance + delta).toFixed(2))),
               };
-        saveActiveUserSnapshot(nextUser);
+        saveActiveUserSnapshot(nextUser, { dirty: true });
         return nextUser;
       });
 
@@ -178,7 +182,7 @@ export default function App() {
                 demoBalance: parsed.demoBalance ?? prev.demoBalance,
                 sandboxCashBalance: parsed.sandboxCashBalance ?? prev.sandboxCashBalance,
               };
-              saveActiveUserSnapshot(synced);
+              saveActiveUserSnapshot(synced, { dirty: false, lastServerSyncAt: Date.now() });
               return synced;
             });
           } else if (isSupabaseConfigured) {
@@ -246,8 +250,9 @@ export default function App() {
           }
           return;
         }
-        setUser(sb.user);
-        saveActiveUserSnapshot(sb.user);
+        const reconciledSb = reconcileUserWithLocalWallet(sb.user, { authoritative: true });
+        setUser(reconciledSb);
+        saveActiveUserSnapshot(reconciledSb, { lastServerSyncAt: Date.now() });
         setPayments(sb.payments);
         setWithdrawals(sb.withdrawals);
         setReferralsList(sb.referrals);
@@ -297,6 +302,7 @@ export default function App() {
       }
       const { parsed: data, rawText } = await parseJsonSafe<{
         user?: UserProfile;
+        walletAuthoritative?: boolean;
         bets?: GameBetRecord[];
         payments?: PaymentTx[];
         withdrawals?: WithdrawalRecord[];
@@ -309,14 +315,7 @@ export default function App() {
       if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
         const fallbackUser = getFallbackSessionUser();
         if (fallbackUser) {
-          const savedWallet = getAccountWalletRecord(fallbackUser.email);
-          const hydrated = savedWallet
-            ? {
-                ...fallbackUser,
-                demoBalance: savedWallet.demoBalance,
-                sandboxCashBalance: savedWallet.sandboxCashBalance,
-              }
-            : fallbackUser;
+          const hydrated = reconcileUserWithLocalWallet(fallbackUser, { authoritative: false });
           setUser(hydrated);
           saveActiveUserSnapshot(hydrated);
           setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
@@ -326,9 +325,17 @@ export default function App() {
       }
 
       if (!res.ok || !data?.user) return;
-      setUser(data.user);
-      saveActiveUserSnapshot(data.user);
-      saveAccountWalletSnapshot(data.user);
+      const reconciledUser = reconcileUserWithLocalWallet(data.user, {
+        authoritative: Boolean(data.walletAuthoritative),
+      });
+      setUser(reconciledUser);
+      saveActiveUserSnapshot(reconciledUser, {
+        lastServerSyncAt: data.walletAuthoritative ? Date.now() : undefined,
+      });
+      saveAccountWalletSnapshot(reconciledUser, {
+        dirty: data.walletAuthoritative ? false : undefined,
+        lastServerSyncAt: data.walletAuthoritative ? Date.now() : undefined,
+      });
       setBets(data.bets || []);
       setPayments(data.payments || []);
       setWithdrawals(data.withdrawals || []);
@@ -380,13 +387,16 @@ export default function App() {
         content?: { faqs?: { items?: { q: string; a: string }[] } };
         aviator?: AviatorSnapshot;
         user?: UserProfile;
+        walletAuthoritative?: boolean;
       }>(res);
 
       if (isStaticHost404(res, rawText, data as Record<string, unknown> | null)) {
         if (!isSupabaseConfigured) {
           const fallbackUser = getFallbackSessionUser();
           if (fallbackUser) {
-            setUser(fallbackUser);
+            const hydrated = reconcileUserWithLocalWallet(fallbackUser, { authoritative: false });
+            setUser(hydrated);
+            saveActiveUserSnapshot(hydrated);
             setWithdrawals(getFallbackWithdrawals(fallbackUser.email));
             setPayments(getFallbackPayments(fallbackUser.email));
           }
@@ -400,7 +410,11 @@ export default function App() {
       if (data.content?.faqs?.items) setFaqs(data.content.faqs.items);
       if (data.aviator) setAviator(data.aviator);
       if (!isSupabaseConfigured && data.user) {
-        setUser(data.user);
+        const reconciled = reconcileUserWithLocalWallet(data.user, {
+          authoritative: Boolean(data.walletAuthoritative),
+        });
+        setUser(reconciled);
+        saveActiveUserSnapshot(reconciled);
         void refreshUserAccount();
       }
     } catch {
@@ -451,12 +465,13 @@ export default function App() {
       .catch(() => undefined);
   }, [user?.uid, user?.referredByCode, user?.referralCode, refreshUserAccount]);
 
-  // Track live website page views for Admin Website Analytics
+  // Persist active view across refreshes and track live page views
   useEffect(() => {
+    saveActiveView(activeView);
     trackPageView(activeView);
   }, [activeView]);
 
-  // Initial bootstrap + Auth subscription (Supabase when configured, otherwise Firebase + cookie session)
+  // Initial bootstrap + Auth subscription + Cross-tab localStorage wallet/session sync
   useEffect(() => {
     void fetchBootstrap();
     void fetchAnalytics();
@@ -472,9 +487,15 @@ export default function App() {
         void refreshUserAccount();
       }
     });
+
+    const unsubCrossTab = subscribeCrossTabAccountSync((syncedUser) => {
+      setUser(syncedUser);
+    });
+
     return () => {
       unsubSupabase();
       unsubFirebase();
+      unsubCrossTab();
     };
   }, [fetchBootstrap, fetchAnalytics, refreshUserAccount]);
 
@@ -772,7 +793,9 @@ export default function App() {
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={async (authenticatedUser) => {
           if (authenticatedUser) {
-            setUser(authenticatedUser);
+            const hydrated = reconcileUserWithLocalWallet(authenticatedUser, { authoritative: false });
+            setUser(hydrated);
+            saveActiveUserSnapshot(hydrated);
           }
           if (activeView === 'home') {
             setActiveView('dashboard');

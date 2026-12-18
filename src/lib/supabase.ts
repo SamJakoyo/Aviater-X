@@ -24,21 +24,40 @@ const cleanClientEnv = (val?: string): string => {
   return s;
 };
 
+const extractClientSupabaseUrlFromJwt = (jwt: string): string => {
+  const parts = jwt.split('.');
+  if (parts.length !== 3 || !parts[1]) return '';
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { ref?: unknown };
+    const ref = typeof payload.ref === 'string' ? payload.ref.trim().toLowerCase() : '';
+    if (/^[a-z0-9-]{8,40}$/.test(ref)) {
+      return `https://${ref}.supabase.co`;
+    }
+  } catch {
+    // Non-JWT publishable key
+  }
+  return '';
+};
+
+const normalizeClientSupabaseUrl = (raw: string): string => {
+  const cleaned = cleanClientEnv(raw).replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const dashMatch = cleaned.match(/supabase\.com\/dashboard\/project\/([a-z0-9-]{8,40})/i);
+  if (dashMatch?.[1]) {
+    return `https://${dashMatch[1].toLowerCase()}.supabase.co`;
+  }
+  if (/^[a-z0-9-]{12,32}$/i.test(cleaned)) {
+    return `https://${cleaned.toLowerCase()}.supabase.co`;
+  }
+  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://') && cleaned.includes('.supabase.co')) {
+    return `https://${cleaned}`;
+  }
+  return cleaned;
+};
+
 const env = import.meta.env as Record<string, string | undefined>;
-const rawUrlCandidate = cleanClientEnv(
-  env.VITE_SUPABASE_URL ||
-    env.NEXT_PUBLIC_SUPABASE_URL ||
-    env.PUBLIC_SUPABASE_URL ||
-    (typeof __SUPABASE_PUBLIC_URL__ !== 'undefined' ? __SUPABASE_PUBLIC_URL__ : '') ||
-    '',
-).replace(/\/+$/, '');
-const rawUrl =
-  rawUrlCandidate &&
-  !rawUrlCandidate.startsWith('http://') &&
-  !rawUrlCandidate.startsWith('https://') &&
-  rawUrlCandidate.includes('.supabase.co')
-    ? `https://${rawUrlCandidate}`
-    : rawUrlCandidate;
 const rawAnonKey = cleanClientEnv(
   env.VITE_SUPABASE_ANON_KEY ||
     env.VITE_SUPABASE_PUBLISHABLE_KEY ||
@@ -50,6 +69,20 @@ const rawAnonKey = cleanClientEnv(
     (typeof __SUPABASE_PUBLIC_ANON_KEY__ !== 'undefined' ? __SUPABASE_PUBLIC_ANON_KEY__ : '') ||
     '',
 );
+
+const explicitClientUrl = normalizeClientSupabaseUrl(
+  env.VITE_SUPABASE_URL ||
+    env.NEXT_PUBLIC_SUPABASE_URL ||
+    env.PUBLIC_SUPABASE_URL ||
+    env.VITE_SUPABASE_PROJECT_URL ||
+    env.NEXT_PUBLIC_SUPABASE_PROJECT_URL ||
+    (typeof __SUPABASE_PUBLIC_URL__ !== 'undefined' ? __SUPABASE_PUBLIC_URL__ : '') ||
+    '',
+);
+
+const rawUrl = explicitClientUrl.startsWith('https://')
+  ? explicitClientUrl
+  : extractClientSupabaseUrlFromJwt(rawAnonKey);
 
 function isValidHttpsUrl(val: string): boolean {
   try {

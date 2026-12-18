@@ -7,6 +7,7 @@ import {
   recordFallbackDeposit,
 } from '../lib/firebase.ts';
 import { isSupabaseConfigured } from '../lib/supabase.ts';
+import { saveAccountWalletSnapshot, saveActiveUserSnapshot } from '../lib/accountPersistence.ts';
 import type { UserProfile } from '../types.ts';
 
 interface MpesaDepositModalProps {
@@ -78,12 +79,18 @@ export default function MpesaDepositModal({
         if (!active || !parsed) return;
 
         if (parsed.status === 'COMPLETED') {
-          if (parsed.sandboxCashBalance === undefined && !isSupabaseConfigured && user) {
-            recordFallbackDeposit({
-              email: user.email,
-              phone: pendingStk.phone,
-              amountKes: pendingStk.amountKes,
-            });
+          if (user) {
+            if (typeof parsed.sandboxCashBalance === 'number') {
+              const updated = { ...user, sandboxCashBalance: parsed.sandboxCashBalance };
+              saveAccountWalletSnapshot(updated, { dirty: false, lastServerSyncAt: Date.now() });
+              saveActiveUserSnapshot(updated, { dirty: false, lastServerSyncAt: Date.now() });
+            } else if (!isSupabaseConfigured) {
+              recordFallbackDeposit({
+                email: user.email,
+                phone: pendingStk.phone,
+                amountKes: pendingStk.amountKes,
+              });
+            }
           }
           await onBalanceUpdated();
           setReceipt(parsed.transaction?.mpesaReceipt || 'VERIFIED');
@@ -158,12 +165,18 @@ export default function MpesaDepositModal({
         return;
       }
       if (parsed?.status === 'COMPLETED') {
-        if (parsed.sandboxCashBalance === undefined && !isSupabaseConfigured && user) {
-          recordFallbackDeposit({
-            email: user.email,
-            phone: pendingStk.phone,
-            amountKes: pendingStk.amountKes,
-          });
+        if (user) {
+          if (typeof parsed.sandboxCashBalance === 'number') {
+            const updated = { ...user, sandboxCashBalance: parsed.sandboxCashBalance };
+            saveAccountWalletSnapshot(updated, { dirty: false, lastServerSyncAt: Date.now() });
+            saveActiveUserSnapshot(updated, { dirty: false, lastServerSyncAt: Date.now() });
+          } else if (!isSupabaseConfigured) {
+            recordFallbackDeposit({
+              email: user.email,
+              phone: pendingStk.phone,
+              amountKes: pendingStk.amountKes,
+            });
+          }
         }
         await onBalanceUpdated();
         setReceipt(parsed.transaction?.mpesaReceipt || 'VERIFIED');

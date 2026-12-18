@@ -13,21 +13,40 @@ const cleanBuildEnv = (val?: string): string => {
   return s.replace(/[\r\n]+/g, '');
 };
 
+const extractSupabaseUrlFromJwt = (jwt?: string): string => {
+  const token = cleanBuildEnv(jwt);
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return '';
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(json) as { ref?: unknown; iss?: unknown };
+    const ref = typeof payload.ref === 'string' ? payload.ref.trim().toLowerCase() : '';
+    if (/^[a-z0-9-]{8,40}$/.test(ref)) {
+      return `https://${ref}.supabase.co`;
+    }
+  } catch {
+    // Non-JWT publishable key (e.g. sb_publishable_...)
+  }
+  return '';
+};
+
+const normalizeSupabaseUrl = (raw?: string): string => {
+  const cleaned = cleanBuildEnv(raw).replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const dashMatch = cleaned.match(/supabase\.com\/dashboard\/project\/([a-z0-9-]{8,40})/i);
+  if (dashMatch?.[1]) {
+    return `https://${dashMatch[1].toLowerCase()}.supabase.co`;
+  }
+  if (/^[a-z0-9-]{12,32}$/i.test(cleaned)) {
+    return `https://${cleaned.toLowerCase()}.supabase.co`;
+  }
+  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://') && cleaned.includes('.supabase.co')) {
+    return `https://${cleaned}`;
+  }
+  return cleaned;
+};
+
 export default defineConfig(() => {
-  const rawUrl = cleanBuildEnv(
-    process.env.VITE_SUPABASE_URL ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      process.env.PUBLIC_SUPABASE_URL ||
-      process.env.SUPABASE_URL ||
-      process.env.SUPABASE_PROJECT_URL ||
-      (process.env.SUPABASE_PROJECT_REF
-        ? `https://${cleanBuildEnv(process.env.SUPABASE_PROJECT_REF)}.supabase.co`
-        : ''),
-  ).replace(/\/+$/, '');
-  const publicSupabaseUrl =
-    rawUrl && !rawUrl.startsWith('http://') && !rawUrl.startsWith('https://') && rawUrl.includes('.supabase.co')
-      ? `https://${rawUrl}`
-      : rawUrl;
   const publicSupabaseAnonKey = cleanBuildEnv(
     process.env.VITE_SUPABASE_ANON_KEY ||
       process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
@@ -41,6 +60,31 @@ export default defineConfig(() => {
       process.env.SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
       '',
   );
+
+  const explicitUrl = normalizeSupabaseUrl(
+    process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.PUBLIC_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      process.env.SUPABASE_PROJECT_URL ||
+      process.env.SUPABASE_API_URL ||
+      process.env.SUPABASE_URI ||
+      process.env.VITE_SUPABASE_PROJECT_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_PROJECT_URL ||
+      process.env.SUPABASE_PROJECT_REF ||
+      process.env.SUPABASE_PROJECT_ID ||
+      '',
+  );
+
+  const publicSupabaseUrl =
+    explicitUrl.startsWith('https://')
+      ? explicitUrl
+      : extractSupabaseUrlFromJwt(publicSupabaseAnonKey) ||
+        extractSupabaseUrlFromJwt(
+          process.env.SUPABASE_SERVICE_ROLE_KEY ||
+            process.env.SUPABASE_SERVICE_KEY ||
+            process.env.SUPABASE_SECRET_KEY,
+        );
 
   return {
     envPrefix: ['VITE_', 'NEXT_PUBLIC_', 'PUBLIC_'],

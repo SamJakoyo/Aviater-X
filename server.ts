@@ -221,6 +221,7 @@ async function startServer() {
 
       res.json({
         user: sanitizeUser(currentUser),
+        walletAuthoritative: true,
         games: catalog.filter((g) => g.slug === 'aviator-x'),
         compliance: publicCompliance,
         content: contentMap,
@@ -628,6 +629,7 @@ async function startServer() {
 
       res.json({
         user: sanitizeUser(user),
+        walletAuthoritative: true,
         bets: userBets,
         payments: userPayments,
         withdrawals: userWithdrawals,

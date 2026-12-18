@@ -37,26 +37,39 @@ const SESSION_SECRET = SERVER_SECRET_SEED
   ? crypto.createHash('sha256').update(`avx-vercel-session-v2:${SERVER_SECRET_SEED}`).digest('hex')
   : crypto.randomBytes(32).toString('hex');
 
+function extractSupabaseUrlFromJwt(jwt: string): string {
+  const parts = jwt.split('.');
+  if (parts.length !== 3 || !parts[1]) return '';
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(json) as { ref?: unknown };
+    const ref = typeof payload.ref === 'string' ? payload.ref.trim().toLowerCase() : '';
+    if (/^[a-z0-9-]{8,40}$/.test(ref)) {
+      return `https://${ref}.supabase.co`;
+    }
+  } catch {
+    // Non-JWT publishable/secret key format (e.g. sb_secret_...)
+  }
+  return '';
+}
+
+function normalizeSupabaseUrl(raw: string): string {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const dashMatch = cleaned.match(/supabase\.com\/dashboard\/project\/([a-z0-9-]{8,40})/i);
+  if (dashMatch?.[1]) {
+    return `https://${dashMatch[1].toLowerCase()}.supabase.co`;
+  }
+  if (/^[a-z0-9-]{12,32}$/i.test(cleaned)) {
+    return `https://${cleaned.toLowerCase()}.supabase.co`;
+  }
+  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://') && cleaned.includes('.supabase.co')) {
+    return `https://${cleaned}`;
+  }
+  return cleaned;
+}
+
 // Resolve Supabase configuration from whichever env var naming convention is set in Vercel
-const rawSupabaseUrlCandidate = cleanEnvValue(
-  process.env['SUPABASE_URL'] ||
-    process.env['VITE_SUPABASE_URL'] ||
-    process.env['NEXT_PUBLIC_SUPABASE_URL'] ||
-    process.env['PUBLIC_SUPABASE_URL'] ||
-    process.env['SUPABASE_PROJECT_URL'] ||
-    (cleanEnvValue(process.env['SUPABASE_PROJECT_REF'] || process.env['SUPABASE_PROJECT_ID'])
-      ? `https://${cleanEnvValue(process.env['SUPABASE_PROJECT_REF'] || process.env['SUPABASE_PROJECT_ID'])}.supabase.co`
-      : ''),
-).replace(/\/+$/, '');
-
-const SUPABASE_URL =
-  rawSupabaseUrlCandidate &&
-  !rawSupabaseUrlCandidate.startsWith('http://') &&
-  !rawSupabaseUrlCandidate.startsWith('https://') &&
-  rawSupabaseUrlCandidate.includes('.supabase.co')
-    ? `https://${rawSupabaseUrlCandidate}`
-    : rawSupabaseUrlCandidate;
-
 const SUPABASE_ANON_KEY = cleanEnvValue(
   process.env['SUPABASE_ANON_KEY'] ||
     process.env['SUPABASE_PUBLISHABLE_KEY'] ||
@@ -80,6 +93,28 @@ const rawServerServiceKey = cleanEnvValue(
 const rawVitePrefixedServiceKey = cleanEnvValue(process.env['VITE_SUPABASE_SERVICE_ROLE_KEY']);
 const serviceKeyPrefixedWithVite = Boolean(!rawServerServiceKey && rawVitePrefixedServiceKey);
 const SUPABASE_SERVICE_KEY = rawServerServiceKey || rawVitePrefixedServiceKey;
+
+const explicitSupabaseUrl = normalizeSupabaseUrl(
+  process.env['SUPABASE_URL'] ||
+    process.env['VITE_SUPABASE_URL'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_URL'] ||
+    process.env['PUBLIC_SUPABASE_URL'] ||
+    process.env['SUPABASE_PROJECT_URL'] ||
+    process.env['SUPABASE_API_URL'] ||
+    process.env['SUPABASE_URI'] ||
+    process.env['VITE_SUPABASE_PROJECT_URL'] ||
+    process.env['NEXT_PUBLIC_SUPABASE_PROJECT_URL'] ||
+    process.env['SUPABASE_PROJECT_REF'] ||
+    process.env['SUPABASE_PROJECT_ID'] ||
+    '',
+);
+
+const derivedUrlFromJwt =
+  !explicitSupabaseUrl.startsWith('https://')
+    ? extractSupabaseUrlFromJwt(SUPABASE_SERVICE_KEY) || extractSupabaseUrlFromJwt(SUPABASE_ANON_KEY)
+    : '';
+
+const SUPABASE_URL = explicitSupabaseUrl.startsWith('https://') ? explicitSupabaseUrl : derivedUrlFromJwt;
 
 const isSupabaseEnabled = Boolean(
   SUPABASE_URL.startsWith('https://') && (SUPABASE_SERVICE_KEY.length >= 20 || SUPABASE_ANON_KEY.length >= 20),
@@ -857,39 +892,79 @@ app.get('/api/bootstrap', async (req, res) => {
   const crashes = getRecentDeterministicCrashes(20);
 
   let userProfile = identity ? buildDefaultUserProfile(identity) : null;
-  if (identity && isSupabaseEnabled) {
-    const sb = createSupabaseForRequest(identity.accessToken);
-    if (sb) {
-      const { data } = await sb.from('profiles').select('*').eq('id', identity.uid).maybeSingle();
-      if (data) {
-        userProfile = {
-          id: stableNumericId(String(data.id)),
-          uid: String(data.id),
-          email: String(data.email || identity.email).toLowerCase(),
-          displayName: String(data.display_name || identity.name || 'Pilot'),
-          phone: (data.phone as string | null) ?? null,
-          avatarUrl: (data.avatar_url as string | null) ?? null,
-          role: String(data.email || identity.email).toLowerCase() === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(data.role || 'USER'),
-          status: String(data.status || 'ACTIVE'),
-          ageVerified: Boolean(data.age_verified),
-          dateOfBirth: null,
-          kycStatus: String(data.kyc_status || 'UNVERIFIED'),
-          jurisdiction: String(data.jurisdiction || 'KE'),
-          referralCode: String(data.referral_code || `AVX-${identity.uid.slice(0, 6).toUpperCase()}`),
-          referredByCode: (data.referred_by_code as string | null) ?? null,
-          demoBalance: Number(data.demo_balance ?? 10000),
-          sandboxCashBalance: Number(data.real_balance ?? 0),
-          promoCreditBalance: Number(data.promo_credit_balance ?? 0),
-          expiredPromoBalance: Number(data.expired_promo_balance ?? 0),
-          preferences: {},
-          createdAt: String(data.created_at || new Date().toISOString()),
-        };
+  let walletAuthoritative = false;
+
+  if (identity) {
+    const memAcct = serverlessAccounts.get(identity.email);
+    const cookieAcct = readAccountCookie(req);
+    const savedRec = memAcct || (cookieAcct?.email === identity.email ? cookieAcct : null);
+    if (savedRec && userProfile) {
+      if (typeof savedRec.demoBalance === 'number') userProfile.demoBalance = savedRec.demoBalance;
+      if (typeof savedRec.realBalance === 'number') userProfile.sandboxCashBalance = savedRec.realBalance;
+      if (savedRec.phone) userProfile.phone = savedRec.phone;
+    }
+
+    if (isSupabaseEnabled) {
+      const sb = createSupabaseAdminClient() || createSupabaseForRequest(identity.accessToken);
+      if (sb) {
+        const { data } = await sb.from('profiles').select('*').eq('id', identity.uid).maybeSingle();
+        if (data) {
+          walletAuthoritative = true;
+          userProfile = {
+            id: stableNumericId(String(data.id)),
+            uid: String(data.id),
+            email: String(data.email || identity.email).toLowerCase(),
+            displayName: String(data.display_name || identity.name || 'Pilot'),
+            phone: (data.phone as string | null) ?? null,
+            avatarUrl: (data.avatar_url as string | null) ?? null,
+            role: String(data.email || identity.email).toLowerCase() === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(data.role || 'USER'),
+            status: String(data.status || 'ACTIVE'),
+            ageVerified: Boolean(data.age_verified),
+            dateOfBirth: null,
+            kycStatus: String(data.kyc_status || 'UNVERIFIED'),
+            jurisdiction: String(data.jurisdiction || 'KE'),
+            referralCode: String(data.referral_code || `AVX-${identity.uid.slice(0, 6).toUpperCase()}`),
+            referredByCode: (data.referred_by_code as string | null) ?? null,
+            demoBalance: Number(data.demo_balance ?? 10000),
+            sandboxCashBalance: Number(data.real_balance ?? 0),
+            promoCreditBalance: Number(data.promo_credit_balance ?? 0),
+            expiredPromoBalance: Number(data.expired_promo_balance ?? 0),
+            preferences: {},
+            createdAt: String(data.created_at || new Date().toISOString()),
+          };
+        }
+      }
+    } else if (isPostgresEnabled) {
+      const pool = await ensurePgTables();
+      if (pool) {
+        const pRes = await pool
+          .query('SELECT * FROM avx_users WHERE LOWER(email) = $1 LIMIT 1', [identity.email.toLowerCase()])
+          .catch(() => null);
+        const row = pRes?.rows?.[0];
+        if (row && userProfile) {
+          walletAuthoritative = true;
+          userProfile = {
+            ...userProfile,
+            uid: String(row.uid),
+            displayName: String(row.display_name || userProfile.displayName),
+            phone: (row.phone as string | null) ?? userProfile.phone,
+            role: userProfile.email === OWNER_ADMIN_EMAIL ? 'SUPER_ADMIN' : String(row.role || 'USER'),
+            status: String(row.status || 'ACTIVE'),
+            kycStatus: String(row.kyc_status || 'UNVERIFIED'),
+            referralCode: String(row.referral_code || userProfile.referralCode),
+            referredByCode: (row.referred_by_code as string | null) ?? null,
+            demoBalance: Number(row.demo_balance ?? 10000),
+            sandboxCashBalance: Number(row.real_balance ?? 0),
+            createdAt: new Date(row.created_at).toISOString(),
+          };
+        }
       }
     }
   }
 
   res.json({
     user: userProfile,
+    walletAuthoritative,
     games: [
       {
         id: 1,
@@ -1752,6 +1827,7 @@ app.get('/api/me', async (req, res) => {
 
   res.json({
     user: userProfile,
+    walletAuthoritative: Boolean(isSupabaseEnabled || isPostgresEnabled),
     bets: [],
     payments,
     withdrawals,

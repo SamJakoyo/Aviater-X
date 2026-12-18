@@ -24,8 +24,13 @@ import {
   supabaseSignOut,
 } from './supabase.ts';
 import {
+  clearAccountSessionToken,
+  getAccountSessionToken,
   getAccountWalletRecord,
+  loadActiveUserSnapshot,
   rememberLoginProfile,
+  saveAccountSessionToken,
+  saveAccountWalletSnapshot,
   saveActiveUserSnapshot,
 } from './accountPersistence.ts';
 import type { PaymentTx, UserProfile, WithdrawalRecord } from '../types.ts';
@@ -40,8 +45,16 @@ const SESSION_TOKEN_STORAGE_KEY = 'avx_session_token_v1';
 
 function readPersistedSessionToken(): string | null {
   try {
-    const saved = localStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
-    return saved && saved.trim() ? saved.trim() : null;
+    const fromSession = sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    if (fromSession && fromSession.trim()) return fromSession.trim();
+    const fromLocal = localStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    if (fromLocal && fromLocal.trim()) return fromLocal.trim();
+    const activeSnap = loadActiveUserSnapshot();
+    if (activeSnap?.email) {
+      const perAccountTok = getAccountSessionToken(activeSnap.email);
+      if (perAccountTok) return perAccountTok;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -67,12 +80,21 @@ interface StoredStaticAccount {
   user: UserProfile;
 }
 
-export function setSessionToken(token: string | null, persist = true) {
+export function setSessionToken(token: string | null, persist = true, accountEmail?: string) {
   memorySessionToken = token;
   try {
-    if (token && persist) {
-      localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
-    } else if (!token) {
+    if (token) {
+      sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+      if (persist) {
+        localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+        if (accountEmail) {
+          saveAccountSessionToken(accountEmail, token);
+        }
+      } else {
+        localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+      }
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
       localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
     }
   } catch {
@@ -86,10 +108,14 @@ export function getSessionToken(): string | null {
   return memorySessionToken;
 }
 
-export function clearSessionToken() {
+export function clearSessionToken(accountEmail?: string) {
   memorySessionToken = null;
   try {
+    sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
     localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    if (accountEmail) {
+      clearAccountSessionToken(accountEmail);
+    }
   } catch {
     // Ignore storage errors
   }
@@ -286,16 +312,31 @@ export function recordFallbackDeposit(params: {
   const key = params.email.trim().toLowerCase();
   const accounts = readStaticAccounts();
   const entry = accounts[key];
-  if (!entry) return null;
+  const activeSnap = loadActiveUserSnapshot();
+  const savedWallet = getAccountWalletRecord(key);
+  const baseUser =
+    entry?.user ||
+    (activeSnap?.email?.toLowerCase() === key ? activeSnap : null) ||
+    buildFallbackProfile({ uid: savedWallet?.uid || `usr_${key}`, email: key, phone: params.phone });
 
+  const currentReal = savedWallet ? Math.max(baseUser.sandboxCashBalance, savedWallet.sandboxCashBalance) : baseUser.sandboxCashBalance;
+  const currentDemo = savedWallet ? savedWallet.demoBalance : baseUser.demoBalance;
   const receipt = `MPX${Math.random().toString(36).slice(2, 9).toUpperCase()}`;
   const updatedUser: UserProfile = {
-    ...entry.user,
-    phone: params.phone || entry.user.phone,
-    sandboxCashBalance: Number((entry.user.sandboxCashBalance + params.amountKes).toFixed(2)),
+    ...baseUser,
+    phone: params.phone || baseUser.phone,
+    demoBalance: currentDemo,
+    sandboxCashBalance: Number((currentReal + params.amountKes).toFixed(2)),
   };
-  accounts[key] = { ...entry, user: updatedUser };
-  writeStaticAccounts(accounts);
+
+  if (entry) {
+    accounts[key] = { ...entry, user: updatedUser };
+    writeStaticAccounts(accounts);
+  }
+  saveAccountWalletSnapshot(updatedUser, { dirty: true });
+  if (activeSnap?.email?.toLowerCase() === key) {
+    saveActiveUserSnapshot(updatedUser, { dirty: true });
+  }
 
   const prevPayments = getFallbackPayments(key);
   const tx: PaymentTx = {
@@ -331,24 +372,35 @@ export function recordFallbackWithdrawal(params: {
   const key = params.email.trim().toLowerCase();
   const accounts = readStaticAccounts();
   const entry = accounts[key];
-  if (!entry) return { error: 'Please sign in again to withdraw.' };
+  const activeSnap = loadActiveUserSnapshot();
+  const savedWallet = getAccountWalletRecord(key);
+  const baseUser =
+    entry?.user || (activeSnap?.email?.toLowerCase() === key ? activeSnap : null);
+  if (!baseUser) return { error: 'Please sign in again to withdraw.' };
 
+  const currentReal = savedWallet ? savedWallet.sandboxCashBalance : baseUser.sandboxCashBalance;
   if (params.amountKes < 1500) {
     return { error: 'Minimum withdrawal is KSh 1,500.' };
   }
   if (params.amountKes > 500000) {
     return { error: 'Maximum single withdrawal is KSh 500,000.' };
   }
-  if (entry.user.sandboxCashBalance < params.amountKes) {
+  if (currentReal < params.amountKes) {
     return { error: 'Insufficient Real balance for this withdrawal.' };
   }
 
   const updatedUser: UserProfile = {
-    ...entry.user,
-    sandboxCashBalance: Number((entry.user.sandboxCashBalance - params.amountKes).toFixed(2)),
+    ...baseUser,
+    sandboxCashBalance: Number((currentReal - params.amountKes).toFixed(2)),
   };
-  accounts[key] = { ...entry, user: updatedUser };
-  writeStaticAccounts(accounts);
+  if (entry) {
+    accounts[key] = { ...entry, user: updatedUser };
+    writeStaticAccounts(accounts);
+  }
+  saveAccountWalletSnapshot(updatedUser, { dirty: true });
+  if (activeSnap?.email?.toLowerCase() === key) {
+    saveActiveUserSnapshot(updatedUser, { dirty: true });
+  }
 
   const taxAmountKes = Number((params.amountKes * 0.3).toFixed(2));
   const netPayoutKes = Number((params.amountKes - taxAmountKes).toFixed(2));
@@ -689,13 +741,22 @@ export async function loginWithEmail(params: {
   const persistSession = params.rememberMe !== false;
 
   const finalizeUser = (res: { token: string; user: UserProfile }) => {
-    setSessionToken(res.token, persistSession);
-    if (persistSession) {
-      saveActiveUserSnapshot(res.user);
-    } else {
-      rememberLoginProfile(res.user);
+    const savedWallet = getAccountWalletRecord(res.user.email || res.user.uid);
+    const hydratedUser =
+      savedWallet &&
+      ((res.user.demoBalance === 10000 && res.user.sandboxCashBalance === 0) || savedWallet.dirty)
+        ? {
+            ...res.user,
+            demoBalance: savedWallet.demoBalance,
+            sandboxCashBalance: Math.max(res.user.sandboxCashBalance, savedWallet.sandboxCashBalance),
+          }
+        : res.user;
+    setSessionToken(res.token, persistSession, hydratedUser.email);
+    saveActiveUserSnapshot(hydratedUser, { persist: persistSession });
+    if (!persistSession) {
+      rememberLoginProfile(hydratedUser);
     }
-    return res;
+    return { token: res.token, user: hydratedUser };
   };
 
   if (isSupabaseConfigured) {
@@ -818,7 +879,8 @@ export async function resendConfirmationEmail(email: string): Promise<string> {
 }
 
 export async function logOut(): Promise<void> {
-  clearSessionToken();
+  const activeSnap = loadActiveUserSnapshot();
+  clearSessionToken(activeSnap?.email);
   saveActiveUserSnapshot(null);
   if (isSupabaseConfigured) {
     await supabaseSignOut();
