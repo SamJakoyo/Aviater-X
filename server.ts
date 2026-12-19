@@ -1894,8 +1894,12 @@ async function startServer() {
         res.status(404).json({ error: 'Deposit transaction not found.' });
         return;
       }
-      if (existing.status !== 'PENDING') {
-        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+      if (existing.status === 'COMPLETED') {
+        res.status(400).json({ error: 'Deposit is already COMPLETED.' });
+        return;
+      }
+      if (nextStatus === 'FAILED' && existing.status === 'FAILED') {
+        res.status(400).json({ error: 'Deposit is already FAILED.' });
         return;
       }
 
@@ -1916,7 +1920,7 @@ async function startServer() {
               : 'Marked failed by administrator.',
           updatedAt: new Date(),
         })
-        .where(and(eq(paymentTransactions.id, targetId), eq(paymentTransactions.status, 'PENDING')))
+        .where(and(eq(paymentTransactions.id, targetId), eq(paymentTransactions.status, existing.status)))
         .returning();
 
       if (!updated) {
@@ -2481,7 +2485,7 @@ async function startServer() {
     if (pageViewEvents.length > 500) {
       pageViewEvents.length = 500;
     }
-    res.status(204).end();
+    res.status(200).json({ ok: true });
   });
 
   app.get('/api/admin/diagnostics', requireAuth, async (req: AuthRequest, res) => {

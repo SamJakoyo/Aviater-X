@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { X, Smartphone, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { X, Smartphone, CheckCircle2, XCircle, Loader2, RefreshCw, Clock } from 'lucide-react';
 import {
   authFetch,
   extractErrorMessage,
@@ -26,9 +26,18 @@ interface PendingStk {
   mode: string;
   statusToken?: string;
   customerMessage: string;
+  startedAt: number;
 }
 
+const PIN_WINDOW_MS = 20 * 60 * 1000; // 20 minutes to enter M-PESA PIN
 const QUICK_AMOUNTS = [100, 250, 500, 1000];
+
+function formatCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export default function MpesaDepositModal({
   open,
@@ -45,6 +54,9 @@ export default function MpesaDepositModal({
   const [pendingStk, setPendingStk] = useState<PendingStk | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
+  const [promptHint, setPromptHint] = useState<string | null>(null);
+  const [remainingMs, setRemainingMs] = useState<number>(PIN_WINDOW_MS);
+  const [resending, setResending] = useState(false);
   const [failReason, setFailReason] = useState<string>('No amount was charged. You can try again anytime.');
   const [needsReauth, setNeedsReauth] = useState(false);
 
@@ -54,15 +66,35 @@ export default function MpesaDepositModal({
     }
   }, [user?.phone, phone]);
 
-  // Poll real Safaricom Daraja STK Push status every 3s while user confirms PIN on their phone
+  // Live 1-second countdown across the 20-minute M-PESA PIN window
+  useEffect(() => {
+    if (!open || step !== 'polling' || !pendingStk) return;
+    const tick = () => {
+      const left = Math.max(0, PIN_WINDOW_MS - (Date.now() - pendingStk.startedAt));
+      setRemainingMs(left);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [open, step, pendingStk]);
+
+  // Poll Safaricom Daraja STK Push status gracefully across the full 20-minute window.
+  // Waits 10 seconds before the first query so the handset has time to display the PIN popup.
   useEffect(() => {
     if (!open || step !== 'polling' || !pendingStk) return;
     let active = true;
-    let attempts = 0;
+    let pollTimer: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!active) return;
+      pollTimer = window.setTimeout(() => {
+        void pollOnce();
+      }, delayMs);
+    };
 
     const pollOnce = async () => {
       if (!active) return;
-      attempts += 1;
+      const elapsed = Date.now() - pendingStk.startedAt;
       try {
         const query = pendingStk.statusToken
           ? `?token=${encodeURIComponent(pendingStk.statusToken)}`
@@ -75,10 +107,13 @@ export default function MpesaDepositModal({
           transaction?: { mpesaReceipt?: string | null };
           sandboxCashBalance?: number;
           resultDesc?: string;
+          promptHint?: string;
+          canResend?: boolean;
+          remainingMs?: number;
         }>(res);
-        if (!active || !parsed) return;
+        if (!active) return;
 
-        if (parsed.status === 'COMPLETED') {
+        if (parsed?.status === 'COMPLETED') {
           if (user) {
             if (typeof parsed.sandboxCashBalance === 'number') {
               const updated = { ...user, sandboxCashBalance: parsed.sandboxCashBalance };
@@ -97,36 +132,117 @@ export default function MpesaDepositModal({
           setStep('done');
           return;
         }
-        if (parsed.status === 'FAILED') {
-          setFailReason(parsed.resultDesc || 'M-PESA payment was cancelled or declined.');
+        if (parsed?.status === 'FAILED') {
+          setFailReason(parsed.resultDesc || 'M-PESA payment was not completed within the 20-minute window.');
           setStep('failed');
           return;
         }
-        if (parsed.resultDesc) {
+        if (parsed?.promptHint) {
+          setPromptHint(parsed.promptHint);
+        }
+        if (parsed?.resultDesc) {
           setStatusMessage(parsed.resultDesc);
         }
       } catch {
         // Keep polling gracefully on transient network blip
       }
 
-      if (attempts >= 40 && active) {
-        setStatusMessage(
-          'Still waiting for Safaricom M-PESA confirmation. Tap "Check Status Now" after entering your PIN on your phone.',
-        );
+      if (!active) return;
+      if (elapsed >= PIN_WINDOW_MS) {
+        setFailReason('M-PESA payment window (20 minutes) expired without PIN confirmation.');
+        setStep('failed');
+        return;
       }
+      // Poll every 5s for the first 3 minutes, then every 10s for the remaining 17 minutes
+      scheduleNext(elapsed < 3 * 60 * 1000 ? 5000 : 10000);
     };
 
-    const timer = window.setInterval(() => {
-      if (attempts < 40) {
-        void pollOnce();
-      }
-    }, 3000);
+    // Wait 10 seconds before the first query so Safaricom delivers the PIN prompt first
+    scheduleNext(10000);
 
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
     };
   }, [open, step, pendingStk, onBalanceUpdated, user]);
+
+  const sendStkPushRequest = useCallback(
+    async (targetPhone: string, targetAmountKes: number, isResend = false) => {
+      setError(null);
+      setNeedsReauth(false);
+      if (isResend) setResending(true);
+      else setSubmitting(true);
+
+      try {
+        const idempotencyKey = `STK-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const res = await authFetch('/api/payments/mpesa/stk-push', {
+          method: 'POST',
+          body: JSON.stringify({
+            phone: targetPhone.trim(),
+            amountKes: targetAmountKes,
+            idempotencyKey,
+          }),
+        });
+        const { parsed: data } = await parseJsonSafe<{
+          transaction?: {
+            checkoutRequestId: string;
+            merchantRequestId: string;
+            amountKes: number;
+            phone: string;
+          };
+          mode?: 'PRODUCTION' | 'SANDBOX';
+          darajaSent?: boolean;
+          statusToken?: string;
+          customerMessage?: string;
+          error?: unknown;
+        }>(res);
+
+        if (res.status === 401) {
+          setNeedsReauth(true);
+          setError('Your login session expired or needs to be refreshed before sending an M-PESA STK Push.');
+          return;
+        }
+
+        if (!res.ok || !data?.transaction || !data?.darajaSent) {
+          setError(
+            extractErrorMessage(
+              data?.error,
+              'Unable to send Safaricom M-PESA STK Push. Check your server Daraja M-PESA credentials.',
+            ),
+          );
+          return;
+        }
+
+        const nextPending: PendingStk = {
+          checkoutRequestId: data.transaction.checkoutRequestId,
+          merchantRequestId: data.transaction.merchantRequestId,
+          amountKes: data.transaction.amountKes,
+          phone: data.transaction.phone,
+          mode: data.mode || 'PRODUCTION',
+          statusToken: data.statusToken,
+          startedAt: Date.now(),
+          customerMessage:
+            data.customerMessage ||
+            'M-PESA STK Push sent to your phone. Enter your M-PESA PIN on your handset to complete.',
+        };
+        setPendingStk(nextPending);
+        setRemainingMs(PIN_WINDOW_MS);
+        setPromptHint(null);
+        setStatusMessage(
+          isResend
+            ? 'Fresh M-PESA PIN prompt sent to your phone. Take your time to enter your PIN.'
+            : nextPending.customerMessage,
+        );
+        setStep('polling');
+      } catch {
+        setError('Network error connecting to M-PESA.');
+      } finally {
+        setSubmitting(false);
+        setResending(false);
+      }
+    },
+    [],
+  );
 
   if (!open) return null;
 
@@ -136,6 +252,8 @@ export default function MpesaDepositModal({
     setPendingStk(null);
     setReceipt(null);
     setStatusMessage('');
+    setPromptHint(null);
+    setRemainingMs(PIN_WINDOW_MS);
     setFailReason('No amount was charged. You can try again anytime.');
     setNeedsReauth(false);
   };
@@ -185,6 +303,9 @@ export default function MpesaDepositModal({
         setFailReason(parsed.resultDesc || 'M-PESA payment was cancelled or declined.');
         setStep('failed');
       } else {
+        if ((parsed as { promptHint?: string } | null)?.promptHint) {
+          setPromptHint((parsed as { promptHint?: string }).promptHint || null);
+        }
         setStatusMessage(parsed?.resultDesc || 'Waiting for M-PESA PIN confirmation on your phone...');
       }
     } catch {
@@ -206,68 +327,7 @@ export default function MpesaDepositModal({
       setError('Maximum single M-PESA deposit is KSh 70,000.');
       return;
     }
-
-    setSubmitting(true);
-    try {
-      const idempotencyKey = `STK-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-      const res = await authFetch('/api/payments/mpesa/stk-push', {
-        method: 'POST',
-        body: JSON.stringify({
-          phone: phone.trim(),
-          amountKes: parsedAmount,
-          idempotencyKey,
-        }),
-      });
-      const { parsed: data } = await parseJsonSafe<{
-        transaction?: {
-          checkoutRequestId: string;
-          merchantRequestId: string;
-          amountKes: number;
-          phone: string;
-        };
-        mode?: 'PRODUCTION' | 'SANDBOX';
-        darajaSent?: boolean;
-        statusToken?: string;
-        customerMessage?: string;
-        error?: unknown;
-      }>(res);
-
-      if (res.status === 401) {
-        setNeedsReauth(true);
-        setError('Your login session expired or needs to be refreshed before sending an M-PESA STK Push.');
-        return;
-      }
-
-      if (!res.ok || !data?.transaction || !data?.darajaSent) {
-        setError(
-          extractErrorMessage(
-            data?.error,
-            'Unable to send Safaricom M-PESA STK Push. Check your server Daraja M-PESA credentials.',
-          ),
-        );
-        return;
-      }
-
-      const nextPending: PendingStk = {
-        checkoutRequestId: data.transaction.checkoutRequestId,
-        merchantRequestId: data.transaction.merchantRequestId,
-        amountKes: data.transaction.amountKes,
-        phone: data.transaction.phone,
-        mode: data.mode || 'PRODUCTION',
-        statusToken: data.statusToken,
-        customerMessage:
-          data.customerMessage ||
-          'M-PESA STK Push sent to your phone. Enter your M-PESA PIN on your handset to complete.',
-      };
-      setPendingStk(nextPending);
-      setStatusMessage(nextPending.customerMessage);
-      setStep('polling');
-    } catch {
-      setError('Network error connecting to M-PESA.');
-    } finally {
-      setSubmitting(false);
-    }
+    await sendStkPushRequest(phone, parsedAmount, false);
   };
 
   return (
@@ -412,38 +472,69 @@ export default function MpesaDepositModal({
                     </div>
                     <div>
                       <h3 className="font-display font-bold text-base text-white">
-                        Check Your Phone
+                        Enter Your M-PESA PIN
                       </h3>
                       <p className="text-xs text-[#C5CAD3] mt-1 leading-relaxed">
-                        A real Safaricom M-PESA STK Push for{' '}
+                        An M-PESA STK Push for{' '}
                         <span className="font-mono font-bold text-[#28A909]">
                           KSh {pendingStk.amountKes.toLocaleString()}
                         </span>{' '}
-                        has been sent to{' '}
+                        was sent to{' '}
                         <span className="font-mono text-white">{pendingStk.phone}</span>. Enter
-                        your M-PESA PIN on your phone to complete payment.
+                        your M-PESA PIN on your handset to complete payment.
                       </p>
                     </div>
-                    {statusMessage && (
-                      <p className="text-[11px] text-[#9299A6]">{statusMessage}</p>
+
+                    <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141720] border border-white/10 text-xs font-mono text-[#C5CAD3] tabular-nums">
+                      <Clock className="w-3.5 h-3.5 text-[#28A909]" />
+                      <span>Window remaining:</span>
+                      <span className="text-white font-bold">{formatCountdown(remainingMs)}</span>
+                    </div>
+
+                    {promptHint && (
+                      <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed text-left">
+                        <div className="font-semibold text-amber-300 mb-0.5">
+                          Need another PIN popup on your phone?
+                        </div>
+                        <div>
+                          Safaricom reported: <span className="font-mono">{promptHint}</span>. If
+                          you already entered your PIN, stay on this screen while we confirm — or
+                          tap <strong className="text-white">Resend Prompt</strong> below to trigger
+                          a fresh PIN prompt.
+                        </div>
+                      </div>
                     )}
+
+                    {statusMessage && (
+                      <p className="text-[11px] text-[#9299A6] leading-relaxed">{statusMessage}</p>
+                    )}
+
                     <div className="grid grid-cols-2 gap-2.5 pt-2">
                       <button
                         type="button"
-                        onClick={resetModal}
-                        className="py-2.5 text-xs font-semibold text-[#C5CAD3] bg-white/5 hover:bg-white/10 rounded-lg cursor-pointer"
+                        disabled={resending || submitting}
+                        onClick={() => void sendStkPushRequest(pendingStk.phone, pendingStk.amountKes, true)}
+                        className="py-2.5 text-xs font-semibold text-white bg-white/10 hover:bg-white/15 disabled:opacity-60 rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        Cancel
+                        <RefreshCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
+                        <span>{resending ? 'Sending...' : 'Resend Prompt'}</span>
                       </button>
                       <button
                         type="button"
-                        disabled={submitting}
+                        disabled={submitting || resending}
                         onClick={handleManualStatusCheck}
                         className="py-2.5 text-xs font-bold text-white bg-[#28A909] hover:bg-[#31C20D] disabled:opacity-60 rounded-lg cursor-pointer"
                       >
                         {submitting ? 'Checking...' : 'Check Status Now'}
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={resetModal}
+                      className="w-full py-2 text-[11px] font-medium text-[#9299A6] hover:text-white cursor-pointer"
+                    >
+                      Cancel &amp; Change Amount
+                    </button>
                   </div>
                 </div>
               )}

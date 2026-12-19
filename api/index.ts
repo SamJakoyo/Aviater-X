@@ -161,7 +161,11 @@ function getPgPool(): Pool | null {
         connectionString: POSTGRES_CONN_URL,
         ssl: isLocal ? undefined : { rejectUnauthorized: false },
         max: 5,
+        idleTimeoutMillis: 15000,
         connectionTimeoutMillis: 10000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+        allowExitOnIdle: true,
       });
     } else {
       pgPoolInstance = new Pool({
@@ -170,7 +174,11 @@ function getPgPool(): Pool | null {
         password: cleanEnvValue(process.env['SQL_PASSWORD']),
         database: cleanEnvValue(process.env['SQL_DB_NAME']),
         max: 5,
+        idleTimeoutMillis: 15000,
         connectionTimeoutMillis: 10000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+        allowExitOnIdle: true,
       });
     }
     pgPoolInstance.on('error', () => undefined);
@@ -1185,7 +1193,7 @@ app.post('/api/analytics/pageview', (req, res) => {
     timestamp: new Date().toISOString(),
   });
   if (pageViewEvents.length > 500) pageViewEvents.length = 500;
-  res.status(204).end();
+  res.status(200).json({ ok: true });
 });
 
 // =========================================================================
@@ -2410,11 +2418,42 @@ interface SignedMpesaPayload {
   amountKes: number;
   idempotencyKey: string;
   resultCode?: number;
+  createdAt?: number;
   exp: number;
 }
 
+const MPESA_PIN_GRACE_WINDOW_MS = 20 * 60 * 1000; // 20 minutes for user to enter M-PESA PIN
+
+function isDarajaStillProcessing(
+  resultCode?: string | number | null,
+  resultDesc?: string | null,
+  errorCode?: string | null,
+  errorMessage?: string | null,
+): boolean {
+  const errCodeStr = String(errorCode || '').trim();
+  const codeStr = resultCode !== undefined && resultCode !== null ? String(resultCode).trim() : '';
+  const desc = `${String(resultDesc || '')} ${String(errorMessage || '')}`.toLowerCase();
+
+  if (errCodeStr === '500.001.1001' || codeStr === '500.001.1001' || codeStr === '4999') {
+    return true;
+  }
+  return (
+    desc.includes('being processed') ||
+    desc.includes('under processing') ||
+    desc.includes('still processing') ||
+    desc.includes('in progress') ||
+    desc.includes('accepted for processing') ||
+    desc.includes('pending')
+  );
+}
+
 function signMpesaPayload(payload: Omit<SignedMpesaPayload, 'exp'>): string {
-  const full: SignedMpesaPayload = { ...payload, exp: Date.now() + 20 * 60 * 1000 };
+  const now = Date.now();
+  const full: SignedMpesaPayload = {
+    ...payload,
+    createdAt: payload.createdAt ?? now,
+    exp: now + 30 * 60 * 1000,
+  };
   const encoded = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', MPESA_HMAC_SECRET).update(encoded).digest('base64url');
   return `mp.${encoded}.${sig}`;
@@ -2743,19 +2782,25 @@ async function queryServerlessDarajaStatus(checkoutRequestId: string): Promise<{
         CheckoutRequestID: checkoutRequestId,
       }),
     });
-    if (res.wafBlocked) return null;
+    if (res.wafBlocked || res.status === 429 || res.status >= 500) {
+      return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
+    }
     let data: {
       ResultCode?: string | number;
       ResultDesc?: string;
       errorCode?: string;
+      errorMessage?: string;
     } = {};
     try {
       data = res.text ? JSON.parse(res.text) : {};
     } catch {
       return null;
     }
-    if (data.errorCode === '500.001.1001') {
-      return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
+    if (isDarajaStillProcessing(data.ResultCode, data.ResultDesc, data.errorCode, data.errorMessage)) {
+      return {
+        status: 'PENDING',
+        resultDesc: 'The transaction is being processed. Waiting for your M-PESA PIN confirmation...',
+      };
     }
     if (data.ResultCode !== undefined && data.ResultCode !== null && String(data.ResultCode) !== '') {
       const code = Number(data.ResultCode);
@@ -2769,7 +2814,7 @@ async function queryServerlessDarajaStatus(checkoutRequestId: string): Promise<{
       return {
         status: 'FAILED',
         resultCode: Number.isFinite(code) ? code : 1032,
-        resultDesc: data.ResultDesc || 'M-PESA payment was cancelled or failed.',
+        resultDesc: data.ResultDesc || 'M-PESA prompt timed out or was cancelled on handset.',
       };
     }
     return { status: 'PENDING', resultDesc: 'Waiting for M-PESA confirmation...' };
@@ -2792,7 +2837,7 @@ async function creditSupabaseDepositIdempotent(params: {
 
   // Update warm memory mirror immediately if present
   const memDep = serverlessDeposits.get(params.checkoutRequestId);
-  if (memDep && memDep.status === 'PENDING') {
+  if (memDep && memDep.status !== 'COMPLETED') {
     memDep.status = 'COMPLETED';
     memDep.mpesaReceipt = fallbackReceipt;
     memDep.resultDesc = 'The service request is processed successfully.';
@@ -2814,7 +2859,7 @@ async function creditSupabaseDepositIdempotent(params: {
         }
         const upd = await pool
           .query(
-            `UPDATE avx_mpesa_deposits SET status = 'COMPLETED', mpesa_receipt = $1, result_desc = 'The service request is processed successfully.' WHERE id = $2 AND status = 'PENDING' RETURNING id`,
+            `UPDATE avx_mpesa_deposits SET status = 'COMPLETED', mpesa_receipt = $1, result_desc = 'The service request is processed successfully.' WHERE id = $2 AND status <> 'COMPLETED' RETURNING id`,
             [fallbackReceipt, existing.id],
           )
           .catch(() => null);
@@ -2891,7 +2936,7 @@ async function creditSupabaseDepositIdempotent(params: {
           result_desc: 'The service request is processed successfully.',
         })
         .eq('id', existing.id)
-        .eq('status', 'PENDING')
+        .neq('status', 'COMPLETED')
         .select('id');
 
       if (Array.isArray(updatedRows) && updatedRows.length > 0) {
@@ -3132,6 +3177,7 @@ app.post('/api/payments/mpesa/stk-push', async (req, res) => {
     phone: normalizedPhone,
     amountKes,
     idempotencyKey,
+    createdAt: Date.now(),
   };
 
   res.status(201).json({
@@ -3172,6 +3218,13 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
     return;
   }
 
+  let createdAtMs = verifiedMeta?.createdAt ?? Date.now();
+  const memExisting = serverlessDeposits.get(checkoutRequestId);
+  if (memExisting?.createdAt) {
+    const parsedMemMs = Date.parse(memExisting.createdAt);
+    if (Number.isFinite(parsedMemMs)) createdAtMs = Math.min(createdAtMs, parsedMemMs);
+  }
+
   // 1. Check Neon PostgreSQL deposit row first (primary), then Supabase DB fallback
   if (usePostgresPrimary) {
     const pool = await ensurePgTables();
@@ -3184,20 +3237,40 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
         )
         .catch(() => null);
       const row = pgRes?.rows?.[0];
-      if (row && row.status !== 'PENDING') {
-        res.json({
-          status: row.status,
-          transaction: {
-            checkoutRequestId: row.checkout_request_id,
-            merchantRequestId: row.merchant_request_id,
-            amountKes: Number(row.amount_kes),
-            phone: row.phone,
-            mpesaReceipt: row.mpesa_receipt,
-            status: row.status,
-          },
-          resultDesc: row.result_desc || undefined,
-        });
-        return;
+      if (row) {
+        const parsedRowMs = Date.parse(String(row.created_at || ''));
+        if (Number.isFinite(parsedRowMs)) createdAtMs = parsedRowMs;
+        if (row.status === 'COMPLETED') {
+          res.json({
+            status: 'COMPLETED',
+            transaction: {
+              checkoutRequestId: row.checkout_request_id,
+              merchantRequestId: row.merchant_request_id,
+              amountKes: Number(row.amount_kes),
+              phone: row.phone,
+              mpesaReceipt: row.mpesa_receipt,
+              status: 'COMPLETED',
+            },
+            resultDesc: row.result_desc || undefined,
+          });
+          return;
+        }
+        const elapsedRowMs = Date.now() - createdAtMs;
+        if (row.status === 'FAILED' && elapsedRowMs >= MPESA_PIN_GRACE_WINDOW_MS) {
+          res.json({
+            status: 'FAILED',
+            transaction: {
+              checkoutRequestId: row.checkout_request_id,
+              merchantRequestId: row.merchant_request_id,
+              amountKes: Number(row.amount_kes),
+              phone: row.phone,
+              mpesaReceipt: row.mpesa_receipt,
+              status: 'FAILED',
+            },
+            resultDesc: row.result_desc || undefined,
+          });
+          return;
+        }
       }
     }
   } else if (isSupabaseEnabled) {
@@ -3210,23 +3283,46 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
         .eq('user_id', identity.uid)
         .maybeSingle();
 
-      if (row && row.status !== 'PENDING') {
-        res.json({
-          status: row.status,
-          transaction: {
-            checkoutRequestId: row.checkout_request_id,
-            merchantRequestId: row.merchant_request_id,
-            amountKes: Number(row.amount_kes),
-            phone: row.phone,
-            mpesaReceipt: row.mpesa_receipt,
-            status: row.status,
-          },
-          resultDesc: row.result_desc || undefined,
-        });
-        return;
+      if (row) {
+        const parsedRowMs = Date.parse(String(row.created_at || ''));
+        if (Number.isFinite(parsedRowMs)) createdAtMs = parsedRowMs;
+        if (row.status === 'COMPLETED') {
+          res.json({
+            status: 'COMPLETED',
+            transaction: {
+              checkoutRequestId: row.checkout_request_id,
+              merchantRequestId: row.merchant_request_id,
+              amountKes: Number(row.amount_kes),
+              phone: row.phone,
+              mpesaReceipt: row.mpesa_receipt,
+              status: 'COMPLETED',
+            },
+            resultDesc: row.result_desc || undefined,
+          });
+          return;
+        }
+        const elapsedRowMs = Date.now() - createdAtMs;
+        if (row.status === 'FAILED' && elapsedRowMs >= MPESA_PIN_GRACE_WINDOW_MS) {
+          res.json({
+            status: 'FAILED',
+            transaction: {
+              checkoutRequestId: row.checkout_request_id,
+              merchantRequestId: row.merchant_request_id,
+              amountKes: Number(row.amount_kes),
+              phone: row.phone,
+              mpesaReceipt: row.mpesa_receipt,
+              status: 'FAILED',
+            },
+            resultDesc: row.result_desc || undefined,
+          });
+          return;
+        }
       }
     }
   }
+
+  const elapsedMs = Math.max(0, Date.now() - createdAtMs);
+  const remainingMs = Math.max(0, MPESA_PIN_GRACE_WINDOW_MS - elapsedMs);
 
   // 2. Actively query Safaricom Daraja STK Push Query API if configured
   const queryRes = await queryServerlessDarajaStatus(checkoutRequestId);
@@ -3257,14 +3353,36 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
     return;
   }
 
-  if (queryRes && queryRes.status === 'FAILED') {
+  // Only finalize as FAILED once the full 20-minute PIN grace window has elapsed
+  const hasGraceExpired = elapsedMs >= MPESA_PIN_GRACE_WINDOW_MS;
+  if (queryRes && queryRes.status === 'FAILED' && !hasGraceExpired) {
+    res.json({
+      status: 'PENDING',
+      canResend: true,
+      remainingMs,
+      promptHint: queryRes.resultDesc || 'Safaricom prompt timed out or was dismissed on your handset.',
+      transaction: { checkoutRequestId, status: 'PENDING' },
+      resultDesc:
+        'Still waiting for your M-PESA PIN confirmation (20-minute window active). If the prompt disappeared on your phone, tap "Resend M-PESA Prompt".',
+    });
+    return;
+  }
+
+  if (hasGraceExpired) {
+    const finalDesc =
+      (queryRes?.status === 'FAILED' && queryRes.resultDesc) ||
+      'M-PESA payment window (20 minutes) expired without PIN confirmation.';
+    if (memExisting && memExisting.status === 'PENDING') {
+      memExisting.status = 'FAILED';
+      memExisting.resultDesc = finalDesc;
+    }
     if (usePostgresPrimary) {
       const pool = await ensurePgTables();
       if (pool) {
         await pool
           .query(
             `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
-            [queryRes.resultDesc || 'Cancelled or failed.', checkoutRequestId],
+            [finalDesc, checkoutRequestId],
           )
           .catch(() => undefined);
       }
@@ -3273,7 +3391,7 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
       if (sbAdmin) {
         await sbAdmin
           .from('mpesa_deposits')
-          .update({ status: 'FAILED', result_desc: queryRes.resultDesc || 'Cancelled or failed.' })
+          .update({ status: 'FAILED', result_desc: finalDesc })
           .eq('checkout_request_id', checkoutRequestId)
           .eq('status', 'PENDING');
       } else if (identity.accessToken) {
@@ -3282,7 +3400,7 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
           await sbUser
             .rpc('mark_mpesa_deposit_failed', {
               p_checkout_request_id: checkoutRequestId,
-              p_result_desc: queryRes.resultDesc || 'Cancelled or failed.',
+              p_result_desc: finalDesc,
             })
             .then(() => undefined, () => undefined);
         }
@@ -3290,14 +3408,16 @@ app.get('/api/payments/mpesa/status/:checkoutRequestId', async (req, res) => {
     }
     res.json({
       status: 'FAILED',
+      remainingMs: 0,
       transaction: { checkoutRequestId, status: 'FAILED' },
-      resultDesc: queryRes.resultDesc,
+      resultDesc: finalDesc,
     });
     return;
   }
 
   res.json({
     status: 'PENDING',
+    remainingMs,
     transaction: { checkoutRequestId, status: 'PENDING' },
     resultDesc: queryRes?.resultDesc || 'Waiting for M-PESA PIN confirmation on your phone...',
   });
@@ -3337,33 +3457,66 @@ app.post('/api/payments/mpesa/callback', async (req, res) => {
           idempotencyKey: checkoutRequestId,
           mpesaReceipt,
         });
-      } else {
+      } else if (!isDarajaStillProcessing(resultCode, resultDesc)) {
+        // Respect the 20-minute PIN window before flipping PENDING -> FAILED
         const memDep = serverlessDeposits.get(checkoutRequestId);
-        if (memDep && memDep.status === 'PENDING') {
-          memDep.status = 'FAILED';
-          memDep.resultDesc = resultDesc || 'Request cancelled by user.';
-        }
+        let shouldMarkFailed = false;
+        const noteText = resultDesc || 'Awaiting PIN confirmation or retry within 20-minute window.';
+
         if (usePostgresPrimary) {
           const pool = await ensurePgTables();
           if (pool) {
-            await pool
-              .query(
-                `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
-                [resultDesc || 'Request cancelled by user.', checkoutRequestId],
-              )
-              .catch(() => undefined);
+            const rowRes = await pool
+              .query('SELECT created_at, status FROM avx_mpesa_deposits WHERE checkout_request_id = $1 LIMIT 1', [
+                checkoutRequestId,
+              ])
+              .catch(() => null);
+            const row = rowRes?.rows?.[0];
+            const createdMs = row?.created_at ? Date.parse(String(row.created_at)) : 0;
+            shouldMarkFailed = createdMs > 0 && Date.now() - createdMs >= MPESA_PIN_GRACE_WINDOW_MS;
+            if (shouldMarkFailed) {
+              await pool
+                .query(
+                  `UPDATE avx_mpesa_deposits SET status = 'FAILED', result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+                  [noteText, checkoutRequestId],
+                )
+                .catch(() => undefined);
+            } else {
+              await pool
+                .query(
+                  `UPDATE avx_mpesa_deposits SET result_desc = $1 WHERE checkout_request_id = $2 AND status = 'PENDING'`,
+                  [`Pending (20m window): ${noteText}`, checkoutRequestId],
+                )
+                .catch(() => undefined);
+            }
           }
         } else if (isSupabaseEnabled && SUPABASE_SERVICE_KEY) {
           const sbAdmin = createSupabaseAdminClient();
           if (sbAdmin) {
+            const { data: row } = await sbAdmin
+              .from('mpesa_deposits')
+              .select('created_at, status')
+              .eq('checkout_request_id', checkoutRequestId)
+              .maybeSingle();
+            const createdMs = row?.created_at ? Date.parse(String(row.created_at)) : 0;
+            shouldMarkFailed = createdMs > 0 && Date.now() - createdMs >= MPESA_PIN_GRACE_WINDOW_MS;
             await sbAdmin
               .from('mpesa_deposits')
-              .update({
-                status: 'FAILED',
-                result_desc: resultDesc || 'Request cancelled by user.',
-              })
+              .update(
+                shouldMarkFailed
+                  ? { status: 'FAILED', result_desc: noteText }
+                  : { result_desc: `Pending (20m window): ${noteText}` },
+              )
               .eq('checkout_request_id', checkoutRequestId)
               .eq('status', 'PENDING');
+          }
+        }
+        if (memDep && memDep.status === 'PENDING') {
+          if (shouldMarkFailed) {
+            memDep.status = 'FAILED';
+            memDep.resultDesc = noteText;
+          } else {
+            memDep.resultDesc = `Pending (20m window): ${noteText}`;
           }
         }
       }
@@ -4782,8 +4935,12 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
         res.status(404).json({ error: 'Deposit record not found.' });
         return;
       }
-      if (existing.status !== 'PENDING') {
-        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+      if (existing.status === 'COMPLETED') {
+        res.status(400).json({ error: 'Deposit is already COMPLETED.' });
+        return;
+      }
+      if (status === 'FAILED' && existing.status === 'FAILED') {
+        res.status(400).json({ error: 'Deposit is already FAILED.' });
         return;
       }
       const finalReceipt =
@@ -4792,7 +4949,7 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
           : existing.mpesa_receipt;
       const upd = await pool
         .query(
-          `UPDATE avx_mpesa_deposits SET status = $1, mpesa_receipt = $2, result_desc = $3 WHERE id = $4 AND status = 'PENDING' RETURNING id`,
+          `UPDATE avx_mpesa_deposits SET status = $1, mpesa_receipt = $2, result_desc = $3 WHERE id = $4 AND status <> 'COMPLETED' RETURNING id`,
           [
             status,
             finalReceipt,
@@ -4830,8 +4987,12 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
         res.status(404).json({ error: 'Deposit record not found.' });
         return;
       }
-      if (existing.status !== 'PENDING') {
-        res.status(400).json({ error: `Deposit is already ${existing.status}.` });
+      if (existing.status === 'COMPLETED') {
+        res.status(400).json({ error: 'Deposit is already COMPLETED.' });
+        return;
+      }
+      if (status === 'FAILED' && existing.status === 'FAILED') {
+        res.status(400).json({ error: 'Deposit is already FAILED.' });
         return;
       }
 
@@ -4851,7 +5012,7 @@ app.patch('/api/admin/payments/:id', async (req, res) => {
               : 'Marked failed by administrator.',
         })
         .eq('id', id)
-        .eq('status', 'PENDING')
+        .neq('status', 'COMPLETED')
         .select('id');
 
       if (updErr || !updatedRows || updatedRows.length === 0) {

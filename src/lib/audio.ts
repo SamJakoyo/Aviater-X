@@ -151,8 +151,14 @@ class SoundEngine {
     return this.ctx;
   }
 
-  private getOutputBus(): { ctx: AudioContext; bus: AudioNode } | null {
+  private getOutputBus(fromUserGesture = false): { ctx: AudioContext; bus: AudioNode } | null {
     if (this._muted || this._volume <= 0.001) return null;
+    if (!fromUserGesture) {
+      if (!this.ctx || !this.compressor || this.ctx.state !== 'running') {
+        return null;
+      }
+      return { ctx: this.ctx, bus: this.compressor };
+    }
     const ctx = this.ensureContext();
     if (!ctx || !this.compressor) return null;
     if (ctx.state === 'suspended') {
@@ -434,7 +440,7 @@ class SoundEngine {
    * Celebratory multi-harmonic cash-out chime (scales richness for high-multiplier wins).
    */
   public playCashout(multiplier = 2): void {
-    const out = this.getOutputBus();
+    const out = this.getOutputBus(true);
     if (!out) return;
     const { ctx, bus } = out;
     const now = ctx.currentTime;
@@ -557,7 +563,7 @@ class SoundEngine {
    * Tactile bet lock-in sound (double-tone confirmation chip).
    */
   public playBetPlaced(): void {
-    const out = this.getOutputBus();
+    const out = this.getOutputBus(true);
     if (!out) return;
     const { ctx, bus } = out;
     const now = ctx.currentTime;
@@ -603,7 +609,7 @@ class SoundEngine {
    * Clean subtle UI click for buttons and stake presets.
    */
   public playClick(): void {
-    const out = this.getOutputBus();
+    const out = this.getOutputBus(true);
     if (!out) return;
     const { ctx, bus } = out;
     const now = ctx.currentTime;

@@ -2528,13 +2528,16 @@ export default function AdminControlCenter({
                                 {p.status}
                               </span>
                               {p.resultDesc && (
-                                <div className="text-[10px] text-[#9299A6] mt-0.5 max-w-[180px] truncate">
+                                <div
+                                  title={p.resultDesc}
+                                  className="text-[10px] text-[#9299A6] mt-1 max-w-[230px] whitespace-normal break-words leading-snug"
+                                >
                                   {p.resultDesc}
                                 </div>
                               )}
                             </td>
                             <td className="px-4 py-2.5 text-right font-sans whitespace-nowrap space-x-1.5">
-                              {p.status === 'PENDING' ? (
+                              {p.status !== 'COMPLETED' ? (
                                 <>
                                   <button
                                     type="button"
@@ -2543,13 +2546,15 @@ export default function AdminControlCenter({
                                   >
                                     Credit
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void reconcileDeposit(p, 'FAILED')}
-                                    className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
-                                  >
-                                    Fail
-                                  </button>
+                                  {p.status === 'PENDING' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void reconcileDeposit(p, 'FAILED')}
+                                      className="px-2.5 py-1 rounded bg-[#F12E3B]/20 text-[#F12E3B] hover:bg-[#F12E3B]/30 text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      Fail
+                                    </button>
+                                  )}
                                 </>
                               ) : (
                                 <span className="text-[#9299A6]">—</span>

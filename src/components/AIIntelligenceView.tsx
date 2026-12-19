@@ -526,8 +526,8 @@ export default function AIIntelligenceView({
               </h2>
               <p className="text-xs text-[#9299A6]">Last 30 completed Aviator flights</p>
             </div>
-            <div className="h-[250px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-[250px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height={250} minWidth={0}>
                 <AreaChart data={analytics?.trendSeries || []}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                   <XAxis dataKey="round" stroke="#9299A6" fontSize={11} />
@@ -567,8 +567,8 @@ export default function AIIntelligenceView({
               </h2>
               <p className="text-xs text-[#9299A6]">Distribution of completed rounds per odd range</p>
             </div>
-            <div className="h-[250px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-[250px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height={250} minWidth={0}>
                 <BarChart data={analytics?.buckets || []}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                   <XAxis dataKey="label" stroke="#9299A6" fontSize={11} />

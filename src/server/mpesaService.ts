@@ -391,6 +391,31 @@ async function initiateRealDarajaStkPush(params: {
   };
 }
 
+export const MPESA_PIN_GRACE_WINDOW_MS = 20 * 60 * 1000; // 20 minutes to enter M-PESA PIN
+
+function isDarajaStillProcessing(
+  resultCode?: string | number | null,
+  resultDesc?: string | null,
+  errorCode?: string | null,
+  errorMessage?: string | null,
+): boolean {
+  const errCodeStr = String(errorCode || '').trim();
+  const codeStr = resultCode !== undefined && resultCode !== null ? String(resultCode).trim() : '';
+  const desc = `${String(resultDesc || '')} ${String(errorMessage || '')}`.toLowerCase();
+
+  if (errCodeStr === '500.001.1001' || codeStr === '500.001.1001' || codeStr === '4999') {
+    return true;
+  }
+  return (
+    desc.includes('being processed') ||
+    desc.includes('under processing') ||
+    desc.includes('still processing') ||
+    desc.includes('in progress') ||
+    desc.includes('accepted for processing') ||
+    desc.includes('pending')
+  );
+}
+
 export async function queryDarajaStkStatus(checkoutRequestId: string): Promise<{
   status: 'PENDING' | 'COMPLETED' | 'FAILED';
   resultCode?: number;
@@ -414,19 +439,25 @@ export async function queryDarajaStkStatus(checkoutRequestId: string): Promise<{
         CheckoutRequestID: checkoutRequestId,
       }),
     });
-    if (res.wafBlocked) return null;
+    if (res.wafBlocked || res.status === 429 || res.status >= 500) {
+      return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
+    }
     let data: {
       ResultCode?: string | number;
       ResultDesc?: string;
       errorCode?: string;
+      errorMessage?: string;
     } = {};
     try {
       data = res.text ? JSON.parse(res.text) : {};
     } catch {
       return null;
     }
-    if (data.errorCode === '500.001.1001') {
-      return { status: 'PENDING', resultDesc: 'Waiting for M-PESA PIN confirmation on your phone...' };
+    if (isDarajaStillProcessing(data.ResultCode, data.ResultDesc, data.errorCode, data.errorMessage)) {
+      return {
+        status: 'PENDING',
+        resultDesc: 'The transaction is being processed. Waiting for your M-PESA PIN confirmation...',
+      };
     }
     if (data.ResultCode !== undefined && data.ResultCode !== null && String(data.ResultCode) !== '') {
       const code = Number(data.ResultCode);
@@ -440,7 +471,7 @@ export async function queryDarajaStkStatus(checkoutRequestId: string): Promise<{
       return {
         status: 'FAILED',
         resultCode: Number.isFinite(code) ? code : 1032,
-        resultDesc: data.ResultDesc || 'M-PESA payment was cancelled or failed.',
+        resultDesc: data.ResultDesc || 'M-PESA prompt timed out or was cancelled on handset.',
       };
     }
     return { status: 'PENDING', resultDesc: 'Waiting for M-PESA confirmation...' };
@@ -559,10 +590,16 @@ export async function checkMpesaTransactionStatus(params: {
     throw new Error('Transaction not found.');
   }
 
-  if (tx.status !== 'PENDING') {
+  const createdAtMs = tx.createdAt ? new Date(tx.createdAt).getTime() : Date.now();
+  const elapsedMs = Math.max(0, Date.now() - createdAtMs);
+  const remainingMs = Math.max(0, MPESA_PIN_GRACE_WINDOW_MS - elapsedMs);
+  const hasGraceExpired = elapsedMs >= MPESA_PIN_GRACE_WINDOW_MS;
+
+  if (tx.status === 'COMPLETED' || (tx.status === 'FAILED' && hasGraceExpired)) {
     const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
     return {
       status: tx.status,
+      remainingMs: 0,
       transaction: tx,
       sandboxCashBalance: u?.sandboxCashBalance ?? 0,
       resultDesc: tx.resultDesc || undefined,
@@ -570,11 +607,11 @@ export async function checkMpesaTransactionStatus(params: {
   }
 
   const queryRes = await queryDarajaStkStatus(tx.checkoutRequestId);
-  if (queryRes && queryRes.status !== 'PENDING') {
+  if (queryRes && queryRes.status === 'COMPLETED') {
     const reconciled = await processMpesaCallback({
       checkoutRequestId: tx.checkoutRequestId,
-      resultCode: queryRes.status === 'COMPLETED' ? 0 : (queryRes.resultCode ?? 1032),
-      resultDesc: queryRes.resultDesc || '',
+      resultCode: 0,
+      resultDesc: queryRes.resultDesc || 'The service request is processed successfully.',
     });
     return {
       status: reconciled.transaction.status,
@@ -584,9 +621,43 @@ export async function checkMpesaTransactionStatus(params: {
     };
   }
 
+  if (queryRes && queryRes.status === 'FAILED' && !hasGraceExpired) {
+    const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
+    return {
+      status: 'PENDING',
+      canResend: true,
+      remainingMs,
+      promptHint: queryRes.resultDesc || 'Safaricom prompt timed out or was dismissed on your handset.',
+      transaction: tx,
+      sandboxCashBalance: u?.sandboxCashBalance ?? 0,
+      resultDesc:
+        'Still waiting for your M-PESA PIN confirmation (20-minute window active). If the prompt disappeared on your phone, tap "Resend M-PESA Prompt".',
+    };
+  }
+
+  if (hasGraceExpired) {
+    const finalDesc =
+      (queryRes?.status === 'FAILED' && queryRes.resultDesc) ||
+      'M-PESA payment window (20 minutes) expired without PIN confirmation.';
+    const reconciled = await processMpesaCallback({
+      checkoutRequestId: tx.checkoutRequestId,
+      resultCode: queryRes?.resultCode ?? 1032,
+      resultDesc: finalDesc,
+      forceExpire: true,
+    });
+    return {
+      status: reconciled.transaction.status,
+      remainingMs: 0,
+      transaction: reconciled.transaction,
+      sandboxCashBalance: reconciled.sandboxCashBalance,
+      resultDesc: reconciled.transaction.resultDesc || finalDesc,
+    };
+  }
+
   const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
   return {
     status: 'PENDING',
+    remainingMs,
     transaction: tx,
     sandboxCashBalance: u?.sandboxCashBalance ?? 0,
     resultDesc: queryRes?.resultDesc || 'Waiting for M-PESA PIN confirmation on your phone...',
@@ -599,6 +670,7 @@ export async function processMpesaCallback(params: {
   resultDesc: string;
   mpesaReceipt?: string;
   rawCallback?: Record<string, unknown>;
+  forceExpire?: boolean;
 }) {
   const [tx] = await db
     .select()
@@ -609,14 +681,44 @@ export async function processMpesaCallback(params: {
     throw new Error('CheckoutRequestID not found.');
   }
 
-  // Strictly idempotent: never double-credit an already finalized transaction
-  if (tx.status !== 'PENDING') {
+  // Strictly idempotent: never double-credit an already COMPLETED transaction
+  if (tx.status === 'COMPLETED') {
     const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
     return {
       alreadyProcessed: true,
       transaction: tx,
       sandboxCashBalance: u?.sandboxCashBalance ?? 0,
     };
+  }
+
+  if (params.resultCode !== 0 && isDarajaStillProcessing(params.resultCode, params.resultDesc)) {
+    const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
+    return {
+      alreadyProcessed: false,
+      transaction: tx,
+      sandboxCashBalance: u?.sandboxCashBalance ?? 0,
+    };
+  }
+
+  if (params.resultCode !== 0 && !params.forceExpire) {
+    const createdAtMs = tx.createdAt ? new Date(tx.createdAt).getTime() : Date.now();
+    if (Date.now() - createdAtMs < MPESA_PIN_GRACE_WINDOW_MS) {
+      const note = params.resultDesc || 'Awaiting PIN confirmation within 20-minute window.';
+      const [updatedTx] = await db
+        .update(paymentTransactions)
+        .set({
+          resultDesc: `Pending (20m window): ${note}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(paymentTransactions.id, tx.id))
+        .returning();
+      const [u] = await db.select().from(users).where(eq(users.id, tx.userId));
+      return {
+        alreadyProcessed: false,
+        transaction: updatedTx || tx,
+        sandboxCashBalance: u?.sandboxCashBalance ?? 0,
+      };
+    }
   }
 
   if (params.resultCode === 0) {

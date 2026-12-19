@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   auth,
@@ -35,14 +35,14 @@ import { computeLocalAnalytics, localAviatorEngine } from './lib/localAviatorEng
 import { trackPageView } from './lib/siteAnalytics.ts';
 import Navbar from './components/Navbar.tsx';
 import LandingPage from './components/LandingPage.tsx';
-import DashboardView from './components/DashboardView.tsx';
-import AviatorGameView from './components/AviatorGameView.tsx';
-import AIIntelligenceView from './components/AIIntelligenceView.tsx';
-import AccountAndCommunityViews from './components/AccountAndCommunityViews.tsx';
-import AdminControlCenter from './components/AdminControlCenter.tsx';
-import MpesaDepositModal from './components/MpesaDepositModal.tsx';
-import WithdrawalModal from './components/WithdrawalModal.tsx';
-import AuthModal from './components/AuthModal.tsx';
+const DashboardView = lazy(() => import('./components/DashboardView.tsx'));
+const AviatorGameView = lazy(() => import('./components/AviatorGameView.tsx'));
+const AIIntelligenceView = lazy(() => import('./components/AIIntelligenceView.tsx'));
+const AccountAndCommunityViews = lazy(() => import('./components/AccountAndCommunityViews.tsx'));
+const AdminControlCenter = lazy(() => import('./components/AdminControlCenter.tsx'));
+const MpesaDepositModal = lazy(() => import('./components/MpesaDepositModal.tsx'));
+const WithdrawalModal = lazy(() => import('./components/WithdrawalModal.tsx'));
+const AuthModal = lazy(() => import('./components/AuthModal.tsx'));
 import type {
   AnalyticsSummary,
   AviatorSnapshot,
@@ -703,107 +703,123 @@ export default function App() {
         />
       )}
 
-      {activeView === 'dashboard' && (
-        <DashboardView
-          user={user}
-          aviator={aviator}
-          bets={bets}
-          notifications={notifications}
-          analytics={analytics}
-          guestDemoBalance={guestDemoBalance}
-          onNavigate={handleNavigate}
-          onOpenDeposit={() => setDepositOpen(true)}
-          onOpenWithdraw={() => setWithdrawOpen(true)}
-          onSignIn={handleOpenSignIn}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div className="min-h-[60vh] flex items-center justify-center">
+            <div className="w-7 h-7 rounded-full border-2 border-[#F12E3B] border-t-transparent animate-spin" />
+          </div>
+        }
+      >
+        {activeView === 'dashboard' && (
+          <DashboardView
+            user={user}
+            aviator={aviator}
+            bets={bets}
+            notifications={notifications}
+            analytics={analytics}
+            guestDemoBalance={guestDemoBalance}
+            onNavigate={handleNavigate}
+            onOpenDeposit={() => setDepositOpen(true)}
+            onOpenWithdraw={() => setWithdrawOpen(true)}
+            onSignIn={handleOpenSignIn}
+          />
+        )}
 
-      {activeView === 'aviator' && (
-        <AviatorGameView
-          aviator={aviator}
-          user={user}
-          guestDemoBalance={guestDemoBalance}
-          onGuestBalanceChange={handleGuestBalanceChange}
-          onLocalBalanceChange={handleLocalBalanceChange}
-          onRefreshUser={refreshUserAccount}
-          onOpenDeposit={() => setDepositOpen(true)}
-          onOpenWithdraw={() => setWithdrawOpen(true)}
-          onOpenAnalyzer={() => handleNavigate('ai')}
-          onSendChat={handleSendChat}
-          guestId={guestId}
-        />
-      )}
+        {activeView === 'aviator' && (
+          <AviatorGameView
+            aviator={aviator}
+            user={user}
+            guestDemoBalance={guestDemoBalance}
+            onGuestBalanceChange={handleGuestBalanceChange}
+            onLocalBalanceChange={handleLocalBalanceChange}
+            onRefreshUser={refreshUserAccount}
+            onOpenDeposit={() => setDepositOpen(true)}
+            onOpenWithdraw={() => setWithdrawOpen(true)}
+            onOpenAnalyzer={() => handleNavigate('ai')}
+            onSendChat={handleSendChat}
+            guestId={guestId}
+          />
+        )}
 
-      {activeView === 'ai' && (
-        <AIIntelligenceView
-          aviator={aviator}
-          analytics={analytics}
-          onRefreshAnalytics={fetchAnalytics}
-          onNavigateToAviator={() => handleNavigate('aviator')}
-        />
-      )}
+        {activeView === 'ai' && (
+          <AIIntelligenceView
+            aviator={aviator}
+            analytics={analytics}
+            onRefreshAnalytics={fetchAnalytics}
+            onNavigateToAviator={() => handleNavigate('aviator')}
+          />
+        )}
 
-      {(activeView === 'history' ||
-        activeView === 'promotions' ||
-        activeView === 'referrals' ||
-        activeView === 'profile' ||
-        activeView === 'support') && (
-        <AccountAndCommunityViews
-          view={activeView}
-          user={user}
-          bets={bets}
-          payments={payments}
-          ledger={ledger}
-          notifications={notifications}
-          referralsList={referralsList}
-          referralSummary={referralSummary}
-          promotions={promotions}
-          compliance={compliance}
-          onSignIn={handleOpenSignIn}
-          onSignOut={handleSignOut}
-          onOpenDeposit={() => setDepositOpen(true)}
-          onOpenWithdraw={() => setWithdrawOpen(true)}
-          onRefreshUser={refreshUserAccount}
-        />
-      )}
+        {(activeView === 'history' ||
+          activeView === 'promotions' ||
+          activeView === 'referrals' ||
+          activeView === 'profile' ||
+          activeView === 'support') && (
+          <AccountAndCommunityViews
+            view={activeView}
+            user={user}
+            bets={bets}
+            payments={payments}
+            ledger={ledger}
+            notifications={notifications}
+            referralsList={referralsList}
+            referralSummary={referralSummary}
+            promotions={promotions}
+            compliance={compliance}
+            onSignIn={handleOpenSignIn}
+            onSignOut={handleSignOut}
+            onOpenDeposit={() => setDepositOpen(true)}
+            onOpenWithdraw={() => setWithdrawOpen(true)}
+            onRefreshUser={refreshUserAccount}
+          />
+        )}
 
-      {activeView === 'admin' && isOwnerAdmin(user) && (
-        <AdminControlCenter user={user} onGlobalRefresh={fetchBootstrap} />
-      )}
+        {activeView === 'admin' && isOwnerAdmin(user) && (
+          <AdminControlCenter user={user} onGlobalRefresh={fetchBootstrap} />
+        )}
 
-      <MpesaDepositModal
-        open={depositOpen}
-        onClose={() => setDepositOpen(false)}
-        user={user}
-        onSignIn={handleOpenSignIn}
-        onBalanceUpdated={refreshUserAccount}
-      />
+        {depositOpen && (
+          <MpesaDepositModal
+            open={depositOpen}
+            onClose={() => setDepositOpen(false)}
+            user={user}
+            onSignIn={handleOpenSignIn}
+            onBalanceUpdated={refreshUserAccount}
+          />
+        )}
 
-      <WithdrawalModal
-        open={withdrawOpen}
-        onClose={() => setWithdrawOpen(false)}
-        user={user}
-        withdrawals={withdrawals}
-        onSignIn={handleOpenSignIn}
-        onBalanceUpdated={refreshUserAccount}
-      />
+        {withdrawOpen && (
+          <WithdrawalModal
+            open={withdrawOpen}
+            onClose={() => setWithdrawOpen(false)}
+            user={user}
+            withdrawals={withdrawals}
+            onSignIn={handleOpenSignIn}
+            onBalanceUpdated={refreshUserAccount}
+          />
+        )}
 
-      <AuthModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onAuthenticated={async (authenticatedUser) => {
-          if (authenticatedUser) {
-            const hydrated = reconcileUserWithLocalWallet(authenticatedUser, { authoritative: false });
-            setUser(hydrated);
-            saveActiveUserSnapshot(hydrated);
-          }
-          if (activeView === 'home') {
-            setActiveView('dashboard');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }
-          await refreshUserAccount();
-        }}
-      />
+        {authModalOpen && (
+          <AuthModal
+            open={authModalOpen}
+            onClose={() => setAuthModalOpen(false)}
+            onAuthenticated={async (authenticatedUser) => {
+              if (authenticatedUser) {
+                const hydrated = reconcileUserWithLocalWallet(authenticatedUser, {
+                  authoritative: false,
+                });
+                setUser(hydrated);
+                saveActiveUserSnapshot(hydrated);
+              }
+              if (activeView === 'home') {
+                setActiveView('dashboard');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }
+              await refreshUserAccount();
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

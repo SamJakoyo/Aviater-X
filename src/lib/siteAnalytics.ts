@@ -125,13 +125,12 @@ export function trackPageView(view: NavView): void {
     // Ignore storage quota issues
   }
 
-  // Fire-and-forget beacon to Express when running full-stack
+  // Fire-and-forget telemetry to Express/Vercel backend
   try {
     void fetch('/api/analytics/pageview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
       body: JSON.stringify(event),
-      keepalive: true,
     }).catch(() => {});
   } catch {
     // Ignore on static hosts
